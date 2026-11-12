@@ -167,7 +167,7 @@ impl Node for NodeHttpClient {
     }
 
     async fn limits(&self) -> Result<LimitsResponseBody, Error> {
-        self.client.limits(self.base_url.clone()).await
+        self.client.limits(self.base_url.clone(), None).await
     }
 
     async fn channel_state(&self, channel_id: ChannelId) -> Result<Option<ChannelState>, Error> {
