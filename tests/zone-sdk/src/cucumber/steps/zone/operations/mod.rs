@@ -57,9 +57,9 @@ use tracing::warn;
 
 use super::runner::{
     self, ChannelUpdate, ChannelUpdateTx, Event, FinalizedOp, FinalizedTx, FundingConfig,
-    InscriptionId, InscriptionInfo, PendingTx, PreparedAtomicBundle, PublishResult,
-    SequencerChannelView, SequencerCheckpoint, SequencerClient, SequencerConfig, TurnNotification,
-    WithdrawArg, WithdrawInputs,
+    InscriptionInfo, PendingTx, PreparedAtomicBundle, PublishResult, SequencerChannelView,
+    SequencerCheckpoint, SequencerClient, SequencerConfig, TurnNotification, TxHash, WithdrawArg,
+    WithdrawInputs,
 };
 
 /// Inscriptions in the just-finalized txs — the permanent, settled part of the

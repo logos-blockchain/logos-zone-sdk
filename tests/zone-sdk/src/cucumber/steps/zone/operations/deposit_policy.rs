@@ -5,10 +5,9 @@ use tokio::sync::broadcast;
 
 use super::{
     ChannelUpdate, ChannelUpdateTx, Event, FinalizedTx, Hash, HashMap, HashSet, IndexedSignatures,
-    Inscription, InscriptionId, Inscriptions as _, Note, NoteId, Outputs, PolicyRuntime,
-    PreparedAtomicBundle, WithdrawArg, WithdrawInputs, ZkPublicKey, ZoneNodeHttpClient,
-    ZoneSequencer, contributed, finalized_inscriptions, make_inscription, runner,
-    to_policy_runtime, warn,
+    Inscription, Inscriptions as _, Note, NoteId, Outputs, PolicyRuntime, PreparedAtomicBundle,
+    TxHash, WithdrawArg, WithdrawInputs, ZkPublicKey, ZoneNodeHttpClient, ZoneSequencer,
+    contributed, finalized_inscriptions, make_inscription, runner, to_policy_runtime, warn,
 };
 
 /// Reactively drive the full deposit lifecycle (pin, then withdraw the
@@ -56,7 +55,7 @@ async fn publish_deposit_inscription<Node>(
     sequencer: &mut ZoneSequencer<Node>,
     inscription: Inscription,
     notes: Vec<NoteId>,
-) -> Option<InscriptionId>
+) -> Option<TxHash>
 where
     Node: lb_zone_sdk::adapter::Node + Clone + Send + Sync + 'static,
 {
@@ -65,7 +64,7 @@ where
         .publish_pin_deposit(inscription, notes)
         .await
     {
-        Ok((result, _)) => Some(result.inscription_id()),
+        Ok((result, _)) => Some(result.tx_hash()),
         Err(error) => {
             warn!(%error, "deposit-pin inscription failed");
             None
@@ -78,7 +77,7 @@ async fn publish_deposit_withdraw<Node>(
     inscription: Inscription,
     withdraw_outputs: &[u64],
     recipient: ZkPublicKey,
-) -> Option<InscriptionId>
+) -> Option<TxHash>
 where
     Node: lb_zone_sdk::adapter::Node + Clone + Send + Sync + 'static,
 {
@@ -96,7 +95,7 @@ where
         )
         .await
     {
-        Ok((result, _)) => Some(result.inscription_id()),
+        Ok((result, _)) => Some(result.tx_hash()),
         Err(error) => {
             warn!(%error, "deposit-withdraw failed");
             None
@@ -566,7 +565,7 @@ pub fn start_deposit_withdraw_policy(
 
 struct DepositWithdrawState {
     notes: Vec<NoteId>,
-    withdraw_tx: Option<InscriptionId>,
+    withdraw_tx: Option<TxHash>,
 }
 
 /// Reactively withdraw the deposit of `target_amount` (no pin step),
@@ -589,7 +588,7 @@ fn retain_live_withdraws(
     let Some(chain) = channel_update.canonical_chain() else {
         return;
     };
-    let live: HashSet<InscriptionId> = chain
+    let live: HashSet<TxHash> = chain
         .map(ChannelUpdateTx::tx_hash)
         .chain(finalized.iter().map(|tx| tx.tx_hash))
         .collect();

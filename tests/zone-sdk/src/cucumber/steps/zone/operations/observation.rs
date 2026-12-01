@@ -507,7 +507,7 @@ async fn poll_sequencer_finalized_until(
 /// transactions reached the canonical chain.
 pub async fn ensure_zone_transactions_included(
     client: &NodeHttpClient,
-    tx_hashes: &[InscriptionId],
+    tx_hashes: &[TxHash],
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
     let included = wait_for_transactions_inclusion(client, tx_hashes, duration).await;
@@ -567,7 +567,7 @@ pub async fn ensure_zone_message_included(
 /// finalized chain.
 pub async fn wait_for_transactions_finalized(
     node_url: Url,
-    tx_hashes: &[InscriptionId],
+    tx_hashes: &[TxHash],
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
     let client = CommonHttpClient::new(None);

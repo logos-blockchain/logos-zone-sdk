@@ -19,13 +19,12 @@ use reqwest::Url;
 use tokio::task::JoinHandle;
 
 use super::steps::zone::runner::{
-    Event, IndexedSignature, InscriptionId, PreparedChannelConfig, SequencerCheckpoint,
-    SequencerClient,
+    Event, IndexedSignature, PreparedChannelConfig, SequencerCheckpoint, SequencerClient, TxHash,
 };
 
 pub struct ZonePublishedMessage {
     pub payload: Inscription,
-    pub inscription_id: Option<InscriptionId>,
+    pub tx_hash: Option<TxHash>,
     /// The channel message id, stable across a stale-refund rebuild.
     pub msg_id: Option<MsgId>,
 }
@@ -245,7 +244,7 @@ impl ZoneState {
         &mut self,
         alias: String,
         payload: Inscription,
-        inscription_id: Option<InscriptionId>,
+        tx_hash: Option<TxHash>,
         msg_id: Option<MsgId>,
         sequencer_alias: Option<&str>,
         checkpoint: Option<SequencerCheckpoint>,
@@ -255,7 +254,7 @@ impl ZoneState {
             alias,
             ZonePublishedMessage {
                 payload,
-                inscription_id,
+                tx_hash,
                 msg_id,
             },
         );
@@ -332,13 +331,13 @@ impl ZoneState {
         Ok(self.account_balances.clone())
     }
 
-    pub fn ordered_inscription_ids(&self) -> Result<Vec<InscriptionId>, StepError> {
+    pub fn ordered_tx_hashes(&self) -> Result<Vec<TxHash>, StepError> {
         self.published_order
             .iter()
             .map(|alias| {
                 self.published_messages
                     .get(alias)
-                    .and_then(|message| message.inscription_id)
+                    .and_then(|message| message.tx_hash)
                     .ok_or(StepError::LogicalError {
                         message: format!(
                             "Zone message alias '{alias}' does not have a tracked inscription id"
@@ -376,13 +375,13 @@ impl ZoneState {
     pub fn message_tx_hashes_for_aliases(
         &self,
         aliases: &[String],
-    ) -> Result<Vec<InscriptionId>, StepError> {
+    ) -> Result<Vec<TxHash>, StepError> {
         aliases
             .iter()
             .map(|alias| {
                 self.published_messages
                     .get(alias)
-                    .and_then(|message| message.inscription_id)
+                    .and_then(|message| message.tx_hash)
                     .ok_or(StepError::LogicalError {
                         message: format!(
                             "Zone message alias '{alias}' does not have a tracked tx hash"

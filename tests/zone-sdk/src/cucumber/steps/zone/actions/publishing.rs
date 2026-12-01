@@ -46,13 +46,9 @@ pub(in super::super) async fn publish_zone_messages(
                 .await
                 .map_err(|error| zone_step_error(step, &error))?;
 
-            ensure_zone_transactions_included(
-                &node,
-                &[result.inscription_id()],
-                Duration::from_mins(3),
-            )
-            .await
-            .map_err(|error| zone_step_error(step, &error))?;
+            ensure_zone_transactions_included(&node, &[result.tx_hash()], Duration::from_mins(3))
+                .await
+                .map_err(|error| zone_step_error(step, &error))?;
 
             published.push(PublishedZoneMessage {
                 alias: alias.clone(),

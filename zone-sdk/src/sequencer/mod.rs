@@ -101,7 +101,7 @@ pub use tx_builder::{sign_inspected, sign_prepared};
 pub use types::{
     AtomicWithdrawInfo, ChannelNote, ChannelTransferInfo, ChannelUpdate, ChannelUpdateTx,
     ChannelWalletView, ConfigInfo, DepositInfo, Error, Event, FinalizedOp, FinalizedTx,
-    FundingConfig, InscriptionId, InscriptionInfo, PendingFunding, PendingTx, PreparedAtomicBundle,
+    FundingConfig, InscriptionInfo, PendingFunding, PendingTx, PreparedAtomicBundle,
     PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
     SequencerConfig, TurnNotification, WithdrawArg, WithdrawInfo, WithdrawInputs,
 };
