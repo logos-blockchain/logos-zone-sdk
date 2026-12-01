@@ -79,6 +79,13 @@ pub struct Oracles {
     /// For each stale posted own tx, the in-turn ticks it sat un-refunded
     /// through, and its stamp when the counting started.
     unrefunded: HashMap<TxHash, (usize, Slot)>,
+    /// The SDK's expiry clock, followed block by block: for each own pending
+    /// tx not mined on the sequencer's branch, the LIB slot its unmined
+    /// stretch began, its funding or its first unmined sighting after being
+    /// mined. A tx mined on the branch has no entry.
+    unmined_since: HashMap<TxHash, Slot>,
+    /// Own pending txs seen mined on the sequencer's branch in this life.
+    mined_before: HashSet<TxHash>,
     /// How many of the node's posts by this sequencer have been judged.
     judged_posts: usize,
     /// The stream position at the previous check: the posts judged now were
@@ -423,6 +430,8 @@ impl Oracles {
         self.started_at = Some(Instant::now());
         self.unposted.clear();
         self.unrefunded.clear();
+        self.unmined_since.clear();
+        self.mined_before.clear();
     }
 
     /// Every deposit an event reports must sit on the branch of the tip the
@@ -444,6 +453,7 @@ impl Oracles {
             return;
         };
         self.lib = Some(checkpoint.lib);
+        self.track_unmined(checkpoint, node, channel);
         self.check_parent_first(
             Layer::Chain,
             "adopted",
@@ -521,6 +531,15 @@ impl Oracles {
             .is_none_or(|previous| self.ticks_by(now) > self.ticks_by(previous));
         self.check_posts(node, channel, name);
         self.check_refunds_not_early(sequencer, channel, name);
+        if let Some(checkpoint) = sequencer.checkpoint() {
+            let pending: HashSet<TxHash> = checkpoint
+                .pending_txs
+                .iter()
+                .map(|(hash, _)| *hash)
+                .collect();
+            self.unmined_since.retain(|hash, _| pending.contains(hash));
+            self.mined_before.retain(|hash| pending.contains(hash));
+        }
         if !sequencer.is_connected() || !node.subscriber_at_tip() || self.lib != Some(node.lib()) {
             return;
         }
@@ -542,18 +561,13 @@ impl Oracles {
     /// Own pending plain inscriptions with their funding stamp, from the
     /// checkpoint; the stamp is the sequencer's LIB slot when the tx was
     /// funded or last re-funded.
-    fn own_fundings(
-        &self,
-        sequencer: &ZoneSequencer<SimNode>,
-        channel: ChannelId,
-    ) -> Option<(Slot, Vec<Funding>)> {
-        let checkpoint = sequencer.checkpoint()?;
+    fn own_fundings(&self, checkpoint: &SequencerCheckpoint, channel: ChannelId) -> Vec<Funding> {
         let stamps: HashMap<TxHash, Slot> = checkpoint
             .funding
             .iter()
             .map(|record| (record.tx_hash, record.funded_at))
             .collect();
-        let fundings = checkpoint
+        checkpoint
             .pending_txs
             .iter()
             .filter(|(hash, _)| !self.exempt.contains(hash))
@@ -561,25 +575,55 @@ impl Oracles {
                 let info = self.own_plain_inscription(tx, channel)?;
                 Some((info.this_msg, *hash, *stamps.get(hash)?))
             })
-            .collect();
-        Some((checkpoint.lib_slot, fundings))
+            .collect()
+    }
+
+    /// Follow the SDK's expiry clock at the block this event processed. An
+    /// own pending tx mined on the branch has no unmined stretch. One not
+    /// mined counts from its funding, or from this block when it was mined
+    /// before; a newer funding stamp, a re-fund attempt, starts it over.
+    fn track_unmined(
+        &mut self,
+        checkpoint: &SequencerCheckpoint,
+        node: &SimNode,
+        channel: ChannelId,
+    ) {
+        let tip = node.pulled_tip();
+        for (_, hash, funded_at) in self.own_fundings(checkpoint, channel) {
+            let mined = tip.map_or_else(
+                || node.is_included(&hash),
+                |tip| node.is_included_at(tip, &hash),
+            );
+            if mined {
+                self.mined_before.insert(hash);
+                self.unmined_since.remove(&hash);
+                continue;
+            }
+            let start = if self.mined_before.contains(&hash) {
+                checkpoint.lib_slot
+            } else {
+                funded_at
+            };
+            let since = self.unmined_since.entry(hash).or_insert(start);
+            *since = (*since).max(funded_at);
+        }
     }
 
     /// A pending own inscription is re-funded, under a new hash or stamped
-    /// anew after a failed re-fund, only once its stamp is more than
-    /// `stale_refund_slots` LIB slots old: the new stamp, the LIB slot of
-    /// the re-fund, must be that far past the old one.
+    /// anew after a failed re-fund, only once it has been unmined for more
+    /// than `stale_refund_slots` LIB slots: the new stamp, the LIB slot of
+    /// the re-fund, must be that far past the start of its unmined stretch.
     fn check_refunds_not_early(
         &mut self,
         sequencer: &ZoneSequencer<SimNode>,
         channel: ChannelId,
         name: &str,
     ) {
-        let Some((_, fundings)) = self.own_fundings(sequencer, channel) else {
+        let Some(checkpoint) = sequencer.checkpoint() else {
             return;
         };
         let window = self.stale_refund_slots;
-        for (msg, hash, funded_at) in fundings {
+        for (msg, hash, funded_at) in self.own_fundings(&checkpoint, channel) {
             let previous = self.fundings.insert(msg, (hash, funded_at));
             if self.orphaned.remove(&msg) {
                 continue;
@@ -590,22 +634,28 @@ impl Oracles {
             if funded_at == old_stamp {
                 continue;
             }
-            let aged = u64::from(funded_at).saturating_sub(u64::from(old_stamp));
+            let since = self
+                .unmined_since
+                .get(&old_hash)
+                .copied()
+                .unwrap_or(old_stamp);
+            let aged = u64::from(funded_at).saturating_sub(u64::from(since));
             if window == 0 || aged <= window {
                 self.record(
                     Layer::Lineage,
                     format!(
                         "{name}: message {msg:?} ({old_hash:?} -> {hash:?}) was re-funded \
-                         {aged} LIB slots after its funding, within the stale window of {window}"
+                         {aged} LIB slots into its unmined stretch, within the stale window \
+                         of {window}"
                     ),
                 );
             }
         }
     }
 
-    /// A posted own inscription not mined on the tip's branch whose stamp is
-    /// more than `stale_refund_slots` LIB slots behind the sequencer's LIB
-    /// is re-funded, a new stamp, by the resubmit timer's next tick in its
+    /// A posted own inscription not mined on the tip's branch, unmined for
+    /// more than `stale_refund_slots` LIB slots by the sequencer's LIB, is
+    /// re-funded, a new stamp, by the resubmit timer's next tick in its
     /// owner's turn: `opportunity` is one such tick since the last check.
     fn check_refunds_not_late(
         &mut self,
@@ -619,12 +669,14 @@ impl Oracles {
         if window == 0 {
             return;
         }
-        let Some((lib_slot, fundings)) = self.own_fundings(sequencer, channel) else {
+        let Some(checkpoint) = sequencer.checkpoint() else {
             return;
         };
+        let lib_slot = checkpoint.lib_slot;
         let mut stale = HashSet::new();
-        for (msg, hash, funded_at) in fundings {
-            let age = u64::from(lib_slot).saturating_sub(u64::from(funded_at));
+        for (msg, hash, funded_at) in self.own_fundings(&checkpoint, channel) {
+            let since = self.unmined_since.get(&hash).copied().unwrap_or(funded_at);
+            let age = u64::from(lib_slot).saturating_sub(u64::from(since));
             if age <= window || node.post_count(&hash) == 0 || node.is_included(&hash) {
                 continue;
             }
@@ -644,8 +696,8 @@ impl Oracles {
                 self.record(
                     Layer::Lineage,
                     format!(
-                        "{name}: posted pending {hash:?} (message {msg:?}) funded {age} LIB slots \
-                         ago, past the stale window of {window}, was not re-funded on \
+                        "{name}: posted pending {hash:?} (message {msg:?}) unmined for {age} LIB \
+                         slots, past the stale window of {window}, was not re-funded on \
                          {IDLE_TICKS} resubmit ticks in its owner's turn"
                     ),
                 );

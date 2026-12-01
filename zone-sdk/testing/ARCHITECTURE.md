@@ -329,8 +329,9 @@ with its node (connected, told about the tip, agreeing on LIB):
   inscription was made after the sequencer's last turn announcement and
   claimed the turn; an own pending inscription chained on the channel tip is
   posted as its owner sees the turn or on the timer's next tick in turn; a
-  posted own inscription left unmined is re-funded neither before its
-  funding stamp is `stale_refund_slots` LIB slots old nor later than the
+  posted own inscription left unmined is re-funded neither before it has
+  been unmined for `stale_refund_slots` LIB slots, counted from its funding
+  or from its first unmined sighting after being mined, nor later than the
   next tick in turn after that;
 - a restart from a checkpoint restores every own pending message the chain
   had not finalized, or sheds it as orphaned.
