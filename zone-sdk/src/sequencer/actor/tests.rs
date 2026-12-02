@@ -2623,3 +2623,161 @@ async fn a_second_config_on_a_pending_config_position_is_refused() {
         "the position is taken while the first config pends: {second:?}"
     );
 }
+
+/// The multi-sig prepare paths, driven through the handle against a channel
+/// holding one deposited note.
+mod prepared_bundles {
+    use lb_core::{events::DepositNote, mantle::NoteId};
+    use lb_groth16::Fr;
+    use lb_key_management_system_service::keys::ZkPublicKey;
+
+    use super::*;
+    use crate::{
+        sequencer::{PreparedAtomicBundle, WithdrawArg, WithdrawInputs, sign_inspected},
+        test_support::deposit_event,
+    };
+
+    fn channel_id() -> ChannelId {
+        ChannelId::from([7; 32])
+    }
+
+    /// The channel's one accredited key, which also runs the sequencer.
+    fn accredited_key() -> Ed25519Key {
+        Ed25519Key::from_bytes(&[0; 32])
+    }
+
+    fn deposited_note() -> DepositNote {
+        DepositNote {
+            note_id: NoteId::from(Fr::from(1001u64)),
+            value: 50,
+            pk: ZkPublicKey::from(Fr::from(7u64)),
+        }
+    }
+
+    /// A ready sequencer whose channel holds `deposited_note`, deposited in a
+    /// finalized genesis block.
+    async fn ready_sequencer_with_deposited_note() -> ZoneSequencer<MockNode> {
+        let sequencer_key = accredited_key();
+        let genesis_tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(InscriptionOp {
+            channel_id: channel_id(),
+            parent: MsgId::root(),
+            inscription: Inscription::new_unchecked(Vec::new()),
+            signer: sequencer_key.public_key().into_unverified(),
+        })]);
+        let deposit = DepositOp {
+            channel_id: channel_id(),
+            inputs: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
+            metadata: Metadata::new_unchecked(vec![1u8]),
+        };
+        let deposit_tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(deposit.clone())]);
+        let genesis_block = api_block(1, 0, 0, vec![genesis_tx, deposit_tx.clone()]);
+        let live_block = api_block(2, 1, 1, Vec::new());
+        let note = deposited_note();
+
+        let node = MockNode {
+            lib: genesis_block.header.id,
+            lib_slot: genesis_block.header.slot,
+            tip: genesis_block.header.id,
+            scripts: scripts(vec![StreamScript {
+                events: vec![live_event(&live_block)],
+                then: StreamEnd::Hang,
+            }]),
+            immutable: vec![genesis_block.clone()],
+            events: HashMap::from([(
+                genesis_block.header.id,
+                deposit_event(&deposit_tx, &deposit, note.value, vec![note]),
+            )]),
+            ..MockNode::default()
+        };
+        let mut sequencer =
+            ZoneSequencer::init(channel_id(), sequencer_key, node, funding_config(), None);
+        loop {
+            if matches!(sequencer.next_event().await, Event::Ready) {
+                break;
+            }
+        }
+        sequencer
+    }
+
+    /// The payload is the hash of `prepared.tx()`: the accredited key signs
+    /// it, and refuses a payload for other ops.
+    fn assert_signs_only_the_hash_of_its_ops(prepared: &PreparedAtomicBundle) {
+        assert_eq!(
+            prepared.sign_payload,
+            prepared.tx().hash().as_signing_bytes().to_vec()
+        );
+        prepared
+            .sign_with(&accredited_key())
+            .expect("the payload is the hash of the ops");
+        assert!(matches!(
+            sign_inspected(
+                &accredited_key(),
+                &prepared.accredited_keys,
+                prepared.tx(),
+                &[0xab; 32]
+            ),
+            Err(Error::Network(_))
+        ));
+    }
+
+    /// A pin deposit carries the inscription and the transfer re-creating the
+    /// pinned note.
+    #[tokio::test]
+    async fn prepared_pin_deposit_signs_the_hash_of_its_ops() {
+        let note = deposited_note();
+        let mut sequencer = ready_sequencer_with_deposited_note().await;
+
+        let prepared = sequencer
+            .handle()
+            .prepare_pin_deposit(
+                Inscription::new_unchecked(b"pin".to_vec()),
+                vec![note.note_id],
+            )
+            .await
+            .expect("the deposited note is tracked");
+
+        let ops: Vec<&Op> = prepared.tx().iter().collect();
+        assert!(matches!(ops[0], Op::ChannelInscribe(op) if op.channel_id == channel_id()));
+        assert!(matches!(
+            ops[1],
+            Op::ChannelTransfer(op)
+                if op.inputs.iter().copied().eq([note.note_id])
+                    && op.outputs.iter().map(|n| (n.value, n.pk)).eq([(note.value, note.pk)])
+        ));
+        assert_eq!(ops.len(), 2);
+        assert_signs_only_the_hash_of_its_ops(&prepared);
+    }
+
+    /// An atomic withdraw carries the inscription, the transfer paying the
+    /// recipient and the withdraw.
+    #[tokio::test]
+    async fn prepared_atomic_withdraw_signs_the_hash_of_its_ops() {
+        let note = deposited_note();
+        let mut sequencer = ready_sequencer_with_deposited_note().await;
+
+        let recipient = Note::new(20, ZkPublicKey::from(Fr::from(9u64)));
+        let prepared = sequencer
+            .handle()
+            .prepare_atomic_withdraw(
+                Inscription::new_unchecked(b"withdraw".to_vec()),
+                vec![WithdrawArg {
+                    outputs: Outputs::try_new(vec![recipient]).unwrap(),
+                }],
+                WithdrawInputs::Auto,
+            )
+            .await
+            .expect("the deposited note covers the withdraw");
+
+        let ops: Vec<&Op> = prepared.tx().iter().collect();
+        assert!(matches!(ops[0], Op::ChannelInscribe(op) if op.channel_id == channel_id()));
+        assert!(matches!(
+            ops[1],
+            Op::ChannelTransfer(op)
+                if op.inputs.iter().copied().eq([note.note_id])
+                    && op.outputs.iter().any(|n| (n.value, n.pk) == (recipient.value, recipient.pk))
+        ));
+        assert!(matches!(ops[2], Op::ChannelWithdraw(op) if op.channel_id == channel_id()));
+        assert_eq!(ops.len(), 3);
+        assert_signs_only_the_hash_of_its_ops(&prepared);
+    }
+}

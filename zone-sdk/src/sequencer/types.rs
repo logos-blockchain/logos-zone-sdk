@@ -269,14 +269,6 @@ impl PreparedAtomicBundle {
         self.transfer_proof.as_ref()
     }
 
-    /// What the bundle does with the channel's notes: the withdraws and the
-    /// recipient outputs of an atomic withdraw, or the notes a pin consumes
-    /// and re-creates.
-    #[must_use]
-    pub const fn kind(&self) -> &PreparedBundleKind {
-        &self.kind
-    }
-
     /// Sign this bundle with `signing_key`; see
     /// [`PreparedChannelConfig::sign_with`]. The payload is derived from
     /// [`Self::tx`], never taken on trust.
@@ -290,8 +282,8 @@ impl PreparedAtomicBundle {
     }
 }
 
-/// The op-specific tail of a [`PreparedAtomicBundle`]: what a signer inspects
-/// beyond the ops, carried back into submission.
+/// The op-specific tail of a [`PreparedAtomicBundle`], carried from prepare
+/// to submission so the pending tx is tracked by what it does.
 #[derive(Debug, Clone)]
 pub enum PreparedBundleKind {
     AtomicWithdraw {
@@ -942,8 +934,8 @@ mod tests {
         channel::{SlotTimeframe, SlotTimeout},
         ledger::{BoundedInputs, NoteId, Outputs},
         ops::channel::{
-            ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp, inscribe::Inscription,
-            withdraw::ChannelWithdrawOp,
+            ChannelId, MsgId, VerifiedChannelKeys, channel_transfer::ChannelTransferOp,
+            config::ChannelConfigOp, inscribe::Inscription, withdraw::ChannelWithdrawOp,
         },
         traits::Hashable as _,
         transactions::{MantleTxBuilder, Ops, TxList},
@@ -1085,19 +1077,21 @@ mod tests {
         ));
     }
 
-    /// A co-signer handed the whole bundle reads the ops and what they do
-    /// with the channel's notes, and signs only their hash.
+    /// A co-signer handed the whole bundle reads the ops and signs only their
+    /// hash.
     #[test]
-    fn bundle_exposes_its_ops_and_kind_and_signs_only_their_hash() {
+    fn bundle_exposes_its_ops_and_signs_only_their_hash() {
         let signer = Ed25519Key::from_bytes(&[5; 32]);
         let accredited_keys = vec![signer.public_key().into_unverified()];
-        let withdraw = Op::ChannelWithdraw(ChannelWithdrawOp {
+        let pinned = NoteId::from(Fr::from(1u64));
+        let transfer = Op::ChannelTransfer(ChannelTransferOp {
             channel_id: ChannelId::from([7; 32]),
-            inputs: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
+            inputs: BoundedInputs::from(pinned).into(),
+            outputs: Outputs::empty(),
         });
-        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(vec![withdraw.clone()]));
+        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(vec![transfer.clone()]));
         let kind = PreparedBundleKind::PinDeposit {
-            consumed_notes: BoundedInputs::from(NoteId::from(Fr::from(2u64))).into(),
+            consumed_notes: BoundedInputs::from(pinned).into(),
             outputs: Outputs::empty(),
         };
         let bundle = |sign_payload: Vec<u8>| PreparedAtomicBundle {
@@ -1116,11 +1110,7 @@ mod tests {
         };
 
         let honest = bundle(payload_of(&tx));
-        assert_eq!(honest.tx().iter().collect::<Vec<_>>(), vec![&withdraw]);
-        assert!(matches!(
-            honest.kind(),
-            PreparedBundleKind::PinDeposit { outputs, .. } if outputs.is_empty()
-        ));
+        assert_eq!(honest.tx().iter().collect::<Vec<_>>(), vec![&transfer]);
         assert!(honest.transfer_proof().is_none());
         honest
             .sign_with(&signer)
