@@ -10,7 +10,7 @@ use operations::{
     AtomicZoneDepositRequest, BundleAnnounce, CustomRepublishDeps, DiscardedPayloads, MultiSigBus,
     PolicyRuntime, PublishDeadline, ZoneAccountBalances, ZoneDeposit, ZoneTestError,
     balance_update_payload, build_zone_deposit, build_zone_deposit_from_values,
-    collect_indexed_messages, collect_indexed_messages_exactly_once, ensure_zone_message_included,
+    collect_indexed_messages, collect_indexed_messages_exactly_once, ensure_zone_messages_included,
     ensure_zone_transactions_included, keygen, parse_balance_payload, pin_payload,
     publish_atomic_zone_withdraw, publish_message_with_retry, replay_finalized_history,
     replayed_inscription_payloads, sequencer_config, sequencer_config_with_pending_submit_depth,
@@ -21,6 +21,6 @@ use operations::{
     wait_for_channel_transfer_input_count, wait_for_channel_view, wait_for_channel_wallet_counts,
     wait_for_channel_wallet_note, wait_for_deposit, wait_for_exact_indexed_payload_count,
     wait_for_finalized_deposit_via_sequencer, wait_for_finalized_withdraw_via_sequencer,
-    wait_for_lib_advance, wait_for_transactions_finalized, wait_for_turn_to_write,
-    wait_for_withdraw, withdraw_payload,
+    wait_for_lib_advance, wait_for_messages_finalized, wait_for_transactions_finalized,
+    wait_for_turn_to_write, wait_for_withdraw, withdraw_payload,
 };

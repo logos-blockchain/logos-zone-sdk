@@ -196,7 +196,7 @@ Because the inscription, the transfer and the withdraw share one transaction, th
 
 `publish_atomic_withdraw` returns the `PublishResult` as soon as the bundle is queued. For a single-sig bundle, `PublishResult.tx` is a `PendingTx::AtomicWithdraw(AtomicWithdrawInfo)` carrying the inscription, the bundled withdraw ops and the recipient `outputs`. Persist it immediately as your outbox.
 
-The same tx later resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes. Because it's a bundle, the inscription, the channel transfer and the withdraw all appear in the same `tx.ops` — match the inscription's `this_msg` against your outbox and iterate the ops. Key the outbox on the message id, not the `tx_hash`: a tx that stays unmined past `stale_refund_slots` is re-funded and re-signed under a new hash, with the same message id, and nothing reports the change.
+The same tx later resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes. Because it's a bundle, the inscription, the channel transfer and the withdraw all appear in the same `tx.ops` — match the inscription's `this_msg` against your outbox and iterate the ops. Key the outbox on the message id, not the `tx_hash`: a tx that stays unmined past `stale_refund_slots` is re-funded and re-signed under a new hash, with the same message id, and nothing reports the change. The message id survives only that re-funding. A bundle you re-issue yourself after an orphan report chains on the parent of that moment, so it is a new message with a new id as well as a new hash.
 
 ```rust
 use lb_zone_sdk::sequencer::{Event, FinalizedOp};
@@ -306,7 +306,7 @@ let (result, checkpoint) = sequencer
 
 #### Observing the result
 
-`submit_signed_tx` returns the `PublishResult` synchronously. Unlike the single-sig flow, the SDK treats the caller-built tx as opaque, so `PublishResult.tx` is `PendingTx::Inscription(InscriptionInfo)` regardless of the underlying ops — the bundle structure is not reconstructed in the result. Persist it as your outbox keyed by the inscription's `this_msg`: a bundle that is shed and re-prepared lands under another `tx_hash`.
+`submit_signed_tx` returns the `PublishResult` synchronously. Unlike the single-sig flow, the SDK treats the caller-built tx as opaque, so `PublishResult.tx` is `PendingTx::Inscription(InscriptionInfo)` regardless of the underlying ops — the bundle structure is not reconstructed in the result. Persist it as your outbox. The SDK never re-funds a caller-built tx: one that stays unmined past `stale_refund_slots` is dropped and reported in `channel_update.orphaned()` under the `tx_hash` you submitted, so that hash is a stable key here. A retry you prepare afterwards chains on the parent of that moment and is a new message, with a new `this_msg` and a new hash, that your outbox has to associate with the original intent itself.
 
 The finalization pattern is the same as in the single-sig case: `Event::BlocksProcessed.finalized` carries the bundle's `FinalizedOp::ChannelTransfer`, `FinalizedOp::Withdraw` and `FinalizedOp::Inscription` in one `tx.ops`. Match by `this_msg` and iterate the ops as shown above.
 
