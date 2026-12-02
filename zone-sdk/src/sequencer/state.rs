@@ -435,24 +435,46 @@ impl TxState {
         funded_at: Slot,
         pre_fund: Option<MantleTxBuilder>,
     ) {
+        self.record_funding(tx_hash, funded_at, pre_fund, funded_at);
+    }
+
+    /// Record a pending tx's funding, with the LIB slot its unmined stretch
+    /// starts at.
+    fn record_funding(
+        &mut self,
+        tx_hash: &TxHash,
+        funded_at: Slot,
+        pre_fund: Option<MantleTxBuilder>,
+        unmined_since: Slot,
+    ) {
         if let Some(pending) = self.pending.get_mut(tx_hash) {
             pending.funded_at = Some(funded_at);
-            pending.unmined_since = Some(funded_at);
+            pending.unmined_since = Some(unmined_since);
             if pre_fund.is_some() {
                 pending.pre_fund = pre_fund;
             }
         } else if let Some(entry) = self.pending_other.get_mut(tx_hash) {
             entry.funded_at = Some(funded_at);
-            entry.unmined_since = Some(funded_at);
+            entry.unmined_since = Some(unmined_since);
         }
     }
 
-    /// Restore a checkpoint's funding records. A restored entry's unmined
-    /// stretch is taken to run from its funding; an entry without a record
-    /// expires like a mirrored entry.
-    pub fn restore_fundings(&mut self, records: impl IntoIterator<Item = PendingFunding>) {
+    /// Restore a checkpoint's funding records at LIB slot `restored_at`. How
+    /// long an entry was unmined before the restart is unknown, so a restored
+    /// entry's unmined stretch starts at the restart; an entry without a
+    /// record expires like a mirrored entry.
+    pub fn restore_fundings(
+        &mut self,
+        records: impl IntoIterator<Item = PendingFunding>,
+        restored_at: Slot,
+    ) {
         for record in records {
-            self.stamp_funding(&record.tx_hash, record.funded_at, record.pre_fund);
+            self.record_funding(
+                &record.tx_hash,
+                record.funded_at,
+                record.pre_fund,
+                restored_at,
+            );
         }
     }
 
@@ -2786,6 +2808,53 @@ mod tests {
         assert_eq!(
             shed.iter().map(Displaced::tx_hash).collect::<Vec<_>>(),
             vec![hash]
+        );
+    }
+
+    /// A restored entry funded long before the restart gets a full window
+    /// from the restart before it is re-funded or shed.
+    #[test]
+    fn restored_entries_count_their_window_from_the_restart() {
+        let genesis = header_id(0);
+        let tip = header_id(1);
+        let channel_id = ChannelId::from([0u8; 32]);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (refundable, msg) = submit_own(&mut state, MsgId::root(), 1);
+        let (shed_only, _) = submit_own(&mut state, msg, 2);
+        state.restore_fundings(
+            [
+                PendingFunding {
+                    tx_hash: refundable,
+                    funded_at: Slot::from(1),
+                    pre_fund: Some(MantleTxBuilder::new()),
+                },
+                PendingFunding {
+                    tx_hash: shed_only,
+                    funded_at: Slot::from(1),
+                    pre_fund: None,
+                },
+            ],
+            Slot::from(100),
+        );
+        state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+
+        assert!(shed_expired(&mut state, tip, Slot::from(100), 3).is_empty());
+        assert!(shed_expired(&mut state, tip, Slot::from(103), 3).is_empty());
+        assert!(
+            state
+                .refund_candidates(tip, Slot::from(103), 3, usize::MAX, channel_id)
+                .is_empty()
+        );
+        let shed = shed_expired(&mut state, tip, Slot::from(104), 3);
+        assert_eq!(
+            shed.iter().map(Displaced::tx_hash).collect::<Vec<_>>(),
+            vec![shed_only]
+        );
+        assert_eq!(
+            state
+                .refund_candidates(tip, Slot::from(104), 3, usize::MAX, channel_id)
+                .len(),
+            1
         );
     }
 
