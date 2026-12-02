@@ -435,46 +435,37 @@ impl TxState {
         funded_at: Slot,
         pre_fund: Option<MantleTxBuilder>,
     ) {
-        self.record_funding(tx_hash, funded_at, pre_fund, funded_at);
+        self.record_funding(tx_hash, funded_at, pre_fund, Some(funded_at));
     }
 
     /// Record a pending tx's funding, with the LIB slot its unmined stretch
-    /// starts at.
+    /// starts at; `None` leaves that to the next shed pass.
     fn record_funding(
         &mut self,
         tx_hash: &TxHash,
         funded_at: Slot,
         pre_fund: Option<MantleTxBuilder>,
-        unmined_since: Slot,
+        unmined_since: Option<Slot>,
     ) {
         if let Some(pending) = self.pending.get_mut(tx_hash) {
             pending.funded_at = Some(funded_at);
-            pending.unmined_since = Some(unmined_since);
+            pending.unmined_since = unmined_since;
             if pre_fund.is_some() {
                 pending.pre_fund = pre_fund;
             }
         } else if let Some(entry) = self.pending_other.get_mut(tx_hash) {
             entry.funded_at = Some(funded_at);
-            entry.unmined_since = Some(unmined_since);
+            entry.unmined_since = unmined_since;
         }
     }
 
-    /// Restore a checkpoint's funding records at LIB slot `restored_at`. How
-    /// long an entry was unmined before the restart is unknown, so a restored
-    /// entry's unmined stretch starts at the restart; an entry without a
-    /// record expires like a mirrored entry.
-    pub fn restore_fundings(
-        &mut self,
-        records: impl IntoIterator<Item = PendingFunding>,
-        restored_at: Slot,
-    ) {
+    /// Restore a checkpoint's funding records. How long an entry was unmined
+    /// before the restart is unknown, so its unmined stretch starts at the
+    /// first shed pass after it, at the LIB of that moment; an entry without
+    /// a record expires like a mirrored entry.
+    pub fn restore_fundings(&mut self, records: impl IntoIterator<Item = PendingFunding>) {
         for record in records {
-            self.record_funding(
-                &record.tx_hash,
-                record.funded_at,
-                record.pre_fund,
-                restored_at,
-            );
+            self.record_funding(&record.tx_hash, record.funded_at, record.pre_fund, None);
         }
     }
 
@@ -2811,8 +2802,8 @@ mod tests {
         );
     }
 
-    /// A restored entry funded long before the restart gets a full window
-    /// from the restart before it is re-funded or shed.
+    /// A restored entry gets a full window from the first shed pass after the
+    /// restart, however far LIB moved while the sequencer was down.
     #[test]
     fn restored_entries_count_their_window_from_the_restart() {
         let genesis = header_id(0);
@@ -2821,21 +2812,20 @@ mod tests {
         let mut state = TxState::new(genesis, MsgId::root());
         let (refundable, msg) = submit_own(&mut state, MsgId::root(), 1);
         let (shed_only, _) = submit_own(&mut state, msg, 2);
-        state.restore_fundings(
-            [
-                PendingFunding {
-                    tx_hash: refundable,
-                    funded_at: Slot::from(1),
-                    pre_fund: Some(MantleTxBuilder::new()),
-                },
-                PendingFunding {
-                    tx_hash: shed_only,
-                    funded_at: Slot::from(1),
-                    pre_fund: None,
-                },
-            ],
-            Slot::from(100),
-        );
+        // Funded at slot 1; the sequencer comes back with LIB at 100, many
+        // windows later.
+        state.restore_fundings([
+            PendingFunding {
+                tx_hash: refundable,
+                funded_at: Slot::from(1),
+                pre_fund: Some(MantleTxBuilder::new()),
+            },
+            PendingFunding {
+                tx_hash: shed_only,
+                funded_at: Slot::from(1),
+                pre_fund: None,
+            },
+        ]);
         state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
 
         assert!(shed_expired(&mut state, tip, Slot::from(100), 3).is_empty());
