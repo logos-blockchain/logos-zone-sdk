@@ -89,11 +89,10 @@ const BODY: &str = "\
     125a178767280000000000000001010000000000000000000000000000000000\
     0000000000000000000000000000000000000000000000111111111111111111\
     1111111111111111111111111111111111111111111111290000000000000000";
-/// Hex of the version 1 envelope, `LZCP` and `1u16`.
 const V1_ENVELOPE: &str = "4c5a43500100";
-/// Hex of the message id `[0x42; 32]`.
 const MSG_ID_42: &str = "4242424242424242424242424242424242424242424242424242424242424242";
-/// Hex of the message id `b"LZCP\x01\x00AAAAAAAAAAAAAAAAAAAAAAAAAA"`.
+/// `b"LZCP\x01\x00AAAAAAAAAAAAAAAAAAAAAAAAAA"`, a message id that starts
+/// with the magic and version 1.
 const MSG_ID_SPELLING_THE_MAGIC: &str =
     "4c5a435001004141414141414141414141414141414141414141414141414141";
 
@@ -101,12 +100,10 @@ fn bytes(hex: &[&str]) -> Vec<u8> {
     hex::decode(hex.concat()).expect("fixture is hex")
 }
 
-/// Written by the SDK before the envelope existed.
 fn v0_bytes(msg_id: &str) -> Vec<u8> {
     bytes(&[msg_id, BODY])
 }
 
-/// Written by version 1 of `to_bytes`.
 fn v1_bytes() -> Vec<u8> {
     bytes(&[V1_ENVELOPE, MSG_ID_42, BODY])
 }

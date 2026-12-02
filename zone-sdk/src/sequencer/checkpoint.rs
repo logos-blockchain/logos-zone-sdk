@@ -15,15 +15,13 @@ use thiserror::Error;
 
 use super::types::SequencerCheckpoint;
 
-/// The first bytes of every versioned checkpoint.
 const MAGIC: [u8; 4] = *b"LZCP";
-/// The version [`to_bytes`] writes.
 const CURRENT_VERSION: u16 = 1;
 
 /// Why checkpoint bytes could not be written or read.
 #[derive(Debug, Error)]
 pub enum CheckpointError {
-    #[error("encoding the checkpoint: {0}")]
+    #[error("encoding for the checkpoint: {0}")]
     Encode(#[source] bincode::Error),
     #[error("decoding a version {version} checkpoint: {source}")]
     Decode {
