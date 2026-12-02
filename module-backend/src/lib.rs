@@ -61,7 +61,7 @@ impl NodeModuleClient {
         );
         rx.await
             .map_err(|_| Error::Client("module reply channel closed".to_owned()))?
-            .map_err(to_sdk_error)
+            .map_err(|e| to_sdk_error(&e))
     }
 
     fn event_stream<T, Sub, Dec>(
@@ -110,11 +110,7 @@ impl NodeModuleClient {
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Used as a `map_err` function, which hands over the error by value."
-)]
-fn to_sdk_error(e: ModuleError) -> Error {
+fn to_sdk_error(e: &ModuleError) -> Error {
     match e {
         ModuleError::Transport { .. } => Error::Client(e.to_string()),
         ModuleError::NodeNotRunning { .. }
