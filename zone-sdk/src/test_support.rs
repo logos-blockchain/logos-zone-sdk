@@ -197,6 +197,9 @@ impl adapter::Node for MockNode {
 
     async fn limits(&self) -> Result<LimitsResponseBody, lb_common_http_client::Error> {
         Ok(LimitsResponseBody {
+            slot: 0,
+            max_transactions: u16::MAX,
+            max_transactions_size: u32::MAX,
             max_op_data_size: u32::MAX,
         })
     }
