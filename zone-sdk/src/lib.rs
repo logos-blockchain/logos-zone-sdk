@@ -76,6 +76,7 @@ pub mod adapter;
 pub mod sequencer;
 #[cfg(test)]
 mod test_support;
+pub mod tx_bytes;
 
 // Logos blockchain crates a zone builds against, re-exported so a zone can
 // depend on this crate alone and move to a new node version with one bump.
