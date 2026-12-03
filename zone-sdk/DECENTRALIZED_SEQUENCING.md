@@ -199,7 +199,7 @@ let ((result, checkpoint), signed_tx) = sequencer
 
 ### Multi-admin: `configuration_threshold > 1`
 
-When the channel has been moved to a threshold larger than 1, `handle.channel_config` is no longer sufficient — it only signs with the local key. The SDK splits the change into a prepare step and a submit step, but it **does not orchestrate signature collection across sequencers**; the committee transport (how the prepared tx and the signatures are exchanged) is the application's responsibility.
+When the channel has been moved to a threshold larger than 1, `handle.channel_config` is no longer sufficient — it only signs with the local key. The SDK splits the change into a prepare step and a submit step, but it **does not orchestrate signature collection across sequencers**; the committee transport (how the prepared tx and the signatures are exchanged) is the application's responsibility. To put the tx on that transport, send `tx_bytes::to_bytes(prepared.tx())` and read it back with `tx_bytes::from_bytes`: the bytes carry their layout, so they decode whatever era they were built in.
 
 1. One sequencer proposes the change with `handle.prepare_channel_config(..)`, which builds and funds the config tx and returns a `PreparedChannelConfig`.
 2. Each key holder inspects `prepared.tx()` and signs it with `prepared.sign_with(&key)`, which returns an `IndexedSignature` indexed against the channel's current accredited keys. A key holder without a running sequencer can call `sign_prepared(&key, &prepared.accredited_keys, &prepared.sign_payload)` instead.
