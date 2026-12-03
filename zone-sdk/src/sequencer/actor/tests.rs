@@ -105,7 +105,7 @@ async fn prepare_submit_deposit_and_inscription() {
         .handle()
         .submit_signed_tx(signed_tx.clone(), msg_id)
         .unwrap();
-    assert_eq!(result.inscription_id(), signed_tx.hash());
+    assert_eq!(result.tx_hash(), signed_tx.hash());
     assert_eq!(checkpoint.last_msg_id, msg_id);
 
     // The post lives in `in_flight` until the drive loop polls it.
@@ -535,7 +535,7 @@ async fn funding_record_survives_a_checkpoint_round_trip() {
         result = publish => result.expect("publish is accepted after Ready"),
         () = async { loop { drop(sequencer.next_event().await); } } => unreachable!(),
     };
-    let tx_hash = result.inscription_id();
+    let tx_hash = result.tx_hash();
     assert_eq!(checkpoint.funding.len(), 1);
     assert_eq!(checkpoint.funding[0].tx_hash, tx_hash);
     assert!(checkpoint.funding[0].pre_fund.is_some());
@@ -1192,7 +1192,7 @@ async fn config_only_block_orphans_pending_inscription_but_keeps_message_tip() {
     .await
     .expect("publish must resolve")
     .expect("publish should be accepted after Ready");
-    let p_hash = result.inscription_id();
+    let p_hash = result.tx_hash();
 
     // Keep driving between the toggles so the down-edge is observed. The
     // config block is recognized by its config entering `adopted`; that

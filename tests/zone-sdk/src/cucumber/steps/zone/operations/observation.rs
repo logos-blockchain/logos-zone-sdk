@@ -507,7 +507,7 @@ async fn poll_sequencer_finalized_until(
 /// transactions reached the canonical chain.
 pub async fn ensure_zone_transactions_included(
     client: &NodeHttpClient,
-    tx_hashes: &[InscriptionId],
+    tx_hashes: &[TxHash],
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
     let included = wait_for_transactions_inclusion(client, tx_hashes, duration).await;
@@ -519,13 +519,12 @@ pub async fn ensure_zone_transactions_included(
     Err(ZoneTestError::InclusionTimeout)
 }
 
-/// Waits until the inscription with `msg_id` sits on `client`'s tip chain,
-/// under whatever tx hash: a stale refund rebuilds a message under a new hash
-/// but keeps its id, so inclusion is a property of the message.
-pub async fn ensure_zone_message_included(
+/// Waits until every message in `messages` sits on `client`'s tip chain, under
+/// whatever tx hash: a stale refund rebuilds a message under a new hash but
+/// keeps its id, so inclusion is a property of the message.
+pub async fn ensure_zone_messages_included(
     client: &NodeHttpClient,
-    channel_id: ChannelId,
-    msg_id: MsgId,
+    messages: &[(ChannelId, MsgId)],
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
     timeout(duration, async {
@@ -537,23 +536,19 @@ pub async fn ensure_zone_message_included(
                     .map_err(|error| ZoneTestError::Consensus {
                         message: error.to_string(),
                     })?;
+            let mut missing: HashSet<_> = messages.iter().copied().collect();
             let mut scanned = HashSet::new();
-            let found = scan_chain_until(
+            scan_chain_until(
                 consensus.cryptarchia_info.tip,
                 &mut scanned,
                 async |header_id| client.block(&header_id).await.ok().flatten(),
                 |block: &ApiBlock| {
-                    block
-                        .transactions
-                        .iter()
-                        .flat_map(|tx| channel_inscriptions(tx, channel_id))
-                        .any(|info| info.this_msg == msg_id)
-                        .then_some(())
+                    remove_messages_in(block, &mut missing);
+                    missing.is_empty().then_some(())
                 },
             )
-            .await
-            .is_some();
-            if found {
+            .await;
+            if missing.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(500)).await;
@@ -563,11 +558,65 @@ pub async fn ensure_zone_message_included(
     .map_err(|_| ZoneTestError::InclusionTimeout)?
 }
 
+/// Waits until every message in `messages` sits at or below LIB, under
+/// whatever tx hash.
+pub async fn wait_for_messages_finalized(
+    node_url: Url,
+    messages: &[(ChannelId, MsgId)],
+    duration: Duration,
+) -> Result<(), ZoneTestError> {
+    let client = CommonHttpClient::new(None);
+
+    timeout(duration, async {
+        loop {
+            let info = client
+                .consensus_info(node_url.clone())
+                .await
+                .map_err(|error| ZoneTestError::Consensus {
+                    message: error.to_string(),
+                })?;
+
+            let mut missing: HashSet<_> = messages.iter().copied().collect();
+            let mut current = info.cryptarchia_info.lib;
+            while !missing.is_empty()
+                && let Some(block) = client
+                    .get_block_by_id(node_url.clone(), current)
+                    .await
+                    .map_err(|error| ZoneTestError::Block {
+                        message: error.to_string(),
+                    })?
+            {
+                remove_messages_in(&block, &mut missing);
+                current = block.header.parent_block;
+            }
+
+            if missing.is_empty() {
+                return Ok(());
+            }
+
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .map_err(|_| ZoneTestError::FinalizationTimeout)?
+}
+
+/// Drops from `missing` every message `block` carries.
+fn remove_messages_in(block: &ApiBlock, missing: &mut HashSet<(ChannelId, MsgId)>) {
+    missing.retain(|&(channel_id, msg_id)| {
+        !block
+            .transactions
+            .iter()
+            .flat_map(|tx| channel_inscriptions(tx, channel_id))
+            .any(|info| info.this_msg == msg_id)
+    });
+}
+
 /// Walks back from LIB until every expected zone transaction is found in the
 /// finalized chain.
 pub async fn wait_for_transactions_finalized(
     node_url: Url,
-    tx_hashes: &[InscriptionId],
+    tx_hashes: &[TxHash],
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
     let client = CommonHttpClient::new(None);

@@ -41,9 +41,6 @@ const DEFAULT_MAX_PENDING_PUBLISH_DEPTH: usize = 100;
 const DEFAULT_STALE_REFUND_SLOTS: u64 = 30;
 const DEFAULT_BACKFILL_BATCH_SLOTS: u64 = 100;
 
-/// Inscription identifier.
-pub type InscriptionId = TxHash;
-
 /// Checkpoint for stop/resume functionality.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SequencerCheckpoint {
@@ -103,9 +100,10 @@ pub struct PublishResult {
 }
 
 impl PublishResult {
-    /// The inscription id (transaction hash) of the submitted tx.
+    /// The hash of the submitted tx. Not a stable identity: a stale re-fund
+    /// rebuilds the tx under a new hash, so match a message by its `this_msg`.
     #[must_use]
-    pub const fn inscription_id(&self) -> InscriptionId {
+    pub const fn tx_hash(&self) -> TxHash {
         self.tx.tx_hash()
     }
 }
