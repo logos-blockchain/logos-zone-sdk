@@ -67,6 +67,7 @@ mod backfill;
 mod block_fetch;
 mod block_states;
 mod channel_wallet;
+mod checkpoint;
 mod client;
 mod handle;
 mod slot_clock;
@@ -78,6 +79,7 @@ mod zone_sequencer;
 pub(super) const TARGET: &str = lb_log_targets::zone_sdk::SEQUENCER;
 
 pub use block_fetch::channel_inscriptions;
+pub use checkpoint::CheckpointError;
 pub use client::SequencerClient;
 pub use handle::SequencerHandle;
 // Re-exported so consumers can inspect and assemble the signature set for

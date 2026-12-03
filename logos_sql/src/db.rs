@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use bincode::Options as _;
 use lb_zone_sdk::{node_types::MsgId, sequencer::SequencerCheckpoint};
 use rusqlite::{
     Connection, ErrorCode as SqliteErrorCode, OpenFlags, OptionalExtension as _, Row,
@@ -473,13 +472,13 @@ impl Databases {
             .flatten();
 
         bytes
-            .map(|bytes| checkpoint_options().deserialize(&bytes))
+            .map(|bytes| SequencerCheckpoint::from_bytes(&bytes))
             .transpose()
             .map_err(Error::from)
     }
 
     pub(crate) fn persist_checkpoint(&self, checkpoint: &SequencerCheckpoint) -> Result<(), Error> {
-        let encoded = checkpoint_options().serialize(checkpoint)?;
+        let encoded = checkpoint.to_bytes()?;
         self.control.execute(UPDATE_CHECKPOINT, [encoded])?;
         Ok(())
     }
@@ -490,7 +489,7 @@ impl Databases {
         &mut self,
         checkpoint: &SequencerCheckpoint,
     ) -> Result<(), Error> {
-        let encoded = checkpoint_options().serialize(checkpoint)?;
+        let encoded = checkpoint.to_bytes()?;
         let transaction = self.control.transaction()?;
 
         transaction.execute(UPDATE_CHECKPOINT, [encoded])?;
@@ -523,7 +522,7 @@ impl Databases {
         this_msg: MsgId,
         pending: &[PendingPublish],
     ) -> Result<(), Error> {
-        let encoded_checkpoint = checkpoint_options().serialize(checkpoint)?;
+        let encoded_checkpoint = checkpoint.to_bytes()?;
         let transaction = self.control.transaction()?;
 
         transaction.execute(UPDATE_CHECKPOINT, [encoded_checkpoint])?;
@@ -1417,13 +1416,6 @@ fn decode_tx_id(bytes: Vec<u8>) -> Result<TxId, Error> {
         .map_err(|_| Error::InvalidLocalState("stored transaction id is malformed"))?;
 
     Ok(bytes.into())
-}
-
-fn checkpoint_options() -> impl bincode::Options {
-    bincode::DefaultOptions::new()
-        .with_little_endian()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
 }
 
 #[cfg(test)]

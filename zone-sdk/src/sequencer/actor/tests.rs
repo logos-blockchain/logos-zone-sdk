@@ -540,9 +540,8 @@ async fn funding_record_survives_a_checkpoint_round_trip() {
     assert_eq!(checkpoint.funding[0].tx_hash, tx_hash);
     assert!(checkpoint.funding[0].pre_fund.is_some());
 
-    let json = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let restored_checkpoint: SequencerCheckpoint =
-        serde_json::from_str(&json).expect("checkpoint deserializes");
+    let bytes = checkpoint.to_bytes().expect("checkpoint encodes");
+    let restored_checkpoint = SequencerCheckpoint::from_bytes(&bytes).expect("checkpoint decodes");
     let restored = ZoneSequencer::init_with_config(
         channel_id,
         sequencer_key,
@@ -1683,12 +1682,12 @@ async fn finalized_config_survives_checkpoint_persistence_and_resume() {
         "build_checkpoint saves it"
     );
 
-    // It survives serde (and `serde(default)` does not clobber a set value).
-    let json = serde_json::to_string(&cp).expect("serialize checkpoint");
-    let cp: SequencerCheckpoint = serde_json::from_str(&json).expect("deserialize checkpoint");
+    // It survives the byte round trip.
+    let bytes = cp.to_bytes().expect("encode checkpoint");
+    let cp = SequencerCheckpoint::from_bytes(&bytes).expect("decode checkpoint");
     assert_eq!(
         cp.finalized_config, finalized_config,
-        "serde round-trips it"
+        "the bytes round-trip it"
     );
 
     // `init_with_config` restores it; a config-free resume keeps it.
