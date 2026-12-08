@@ -39,7 +39,7 @@ use tracing::warn;
 use super::{
     AtomicZoneDepositRequest, BundleAnnounce, CustomRepublishDeps, DiscardedPayloads, MultiSigBus,
     PolicyRuntime, PublishDeadline, ZoneAccountBalances, ZoneDeposit, ZoneTestError,
-    build_zone_deposit, build_zone_deposit_from_values, ensure_zone_transactions_included,
+    build_zone_deposit, build_zone_deposit_from_values, ensure_zone_messages_included,
     errors::{log_step_error, zone_step_error},
     keygen, publish_atomic_zone_withdraw, publish_message_with_retry,
     runner::{Event, PublishResult, SequencerCheckpoint, SequencerClient, ViewViolation},

@@ -1,7 +1,7 @@
 use super::{
     ConcurrentZoneMessageRow, DEFAULT_ZONE_SEQUENCER, Duration, Inscription, PublishDeadline,
     PublishedZoneMessage, Step, StepError, StepResult, ZoneReaderConfig, ZoneWorld,
-    ensure_zone_transactions_included, group_zone_messages_by_sequencer, join_all, log_step_error,
+    ensure_zone_messages_included, group_zone_messages_by_sequencer, join_all, log_step_error,
     publish_message_with_retry, remember_published_zone_message, zone_step_error,
 };
 
@@ -33,6 +33,7 @@ pub(in super::super) async fn publish_zone_messages(
         step,
         world.zone_node_http_client_for_sequencer(&sequencer_alias),
     )?;
+    let channel_id = world.zone.sequencer_channel_id(&sequencer_alias)?;
 
     let published = {
         let sequencer =
@@ -46,9 +47,9 @@ pub(in super::super) async fn publish_zone_messages(
                 .await
                 .map_err(|error| zone_step_error(step, &error))?;
 
-            ensure_zone_transactions_included(
+            ensure_zone_messages_included(
                 &node,
-                &[result.inscription_id()],
+                &[(channel_id, result.tx.inscription().this_msg)],
                 Duration::from_mins(3),
             )
             .await

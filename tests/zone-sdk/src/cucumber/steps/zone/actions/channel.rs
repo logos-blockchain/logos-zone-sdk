@@ -198,7 +198,7 @@ async fn record_submitted_config(
     post_call_checkpoint: SequencerCheckpoint,
     checkpoint_rx: &mut tokio::sync::watch::Receiver<Option<SequencerCheckpoint>>,
 ) -> StepResult {
-    let tx_hash = result.inscription_id();
+    let tx_hash = result.tx_hash();
     let checkpoint = if post_call_checkpoint
         .pending_txs
         .iter()
@@ -268,7 +268,7 @@ pub(in super::super) fn remember_published_zone_message(
     world.zone.remember_zone_message(
         message_alias,
         payload,
-        Some(result.inscription_id()),
+        Some(result.tx_hash()),
         Some(result.tx.inscription().this_msg),
         Some(sequencer_alias),
         checkpoint,
@@ -498,12 +498,12 @@ pub(in super::super) async fn submit_atomic_zone_deposit_transaction(
     record_zone_wallet_submission(
         world,
         &wallet.wallet_name,
-        submission.publish.inscription_id(),
+        submission.publish.tx_hash(),
         submission.reserved_inputs,
     )?;
     world
         .node
-        .remember_submitted_transaction(transaction_alias, submission.publish.inscription_id());
+        .remember_submitted_transaction(transaction_alias, submission.publish.tx_hash());
 
     Ok(())
 }
@@ -543,7 +543,7 @@ pub(in super::super) async fn submit_zone_withdraw_transaction(
     );
     world
         .node
-        .remember_submitted_transaction(transaction_alias, submission.publish.inscription_id());
+        .remember_submitted_transaction(transaction_alias, submission.publish.tx_hash());
 
     Ok(())
 }
@@ -612,7 +612,7 @@ pub(in super::super) async fn publish_atomic_zone_withdraw_transaction(
     );
     world
         .node
-        .remember_submitted_transaction(bundle_alias, submission.publish.inscription_id());
+        .remember_submitted_transaction(bundle_alias, submission.publish.tx_hash());
 
     Ok(())
 }

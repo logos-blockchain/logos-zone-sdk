@@ -18,13 +18,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use lb_core::mantle::{ops::channel::MsgId, transactions::hash::TxHash};
+use lb_core::mantle::ops::channel::MsgId;
+pub use lb_core::mantle::transactions::hash::TxHash;
 pub use lb_zone_sdk::sequencer::{
     AtomicWithdrawInfo, ChannelUpdate, ChannelUpdateTx, DepositInfo, Error, Event, FinalizedOp,
-    FinalizedTx, FundingConfig, IndexedSignature, InscriptionId, InscriptionInfo, PendingTx,
-    PreparedAtomicBundle, PreparedChannelConfig, PublishResult, SequencerChannelView,
-    SequencerCheckpoint, SequencerClient, SequencerConfig, TurnNotification, WithdrawArg,
-    WithdrawInfo, WithdrawInputs,
+    FinalizedTx, FundingConfig, IndexedSignature, InscriptionInfo, PendingTx, PreparedAtomicBundle,
+    PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
+    SequencerClient, SequencerConfig, TurnNotification, WithdrawArg, WithdrawInfo, WithdrawInputs,
 };
 use lb_zone_sdk::{adapter, sequencer::ZoneSequencer};
 use tokio::{
