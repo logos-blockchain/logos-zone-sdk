@@ -78,7 +78,7 @@ mod v1 {
             ledger::{NoteId, verification_mode::StandardMode},
             ops::channel::MsgId,
             traits::MantleTx as _,
-            transactions::{MantleTxBuilder, TxHash, states::Unverified},
+            transactions::{MantleTxBuilder, TxDecodeContext, TxHash, states::Unverified},
         },
     };
     use lb_key_management_system_service::keys::ZkPublicKey;
@@ -143,15 +143,19 @@ mod v1 {
         type Error = CheckpointError;
 
         fn try_from(checkpoint: Checkpoint) -> Result<Self, Self::Error> {
-            // The sequencer admitted these txs under the limits of their day,
-            // so none is applied on the way back.
+            // Canonical bytes are in the master layout. The sequencer admitted
+            // these txs under the limits of their day, so none is applied on
+            // the way back.
             let pending_txs = checkpoint
                 .pending_txs
                 .into_iter()
                 .map(|(tx_hash, bytes)| {
-                    SignedOps::<Unverified, StandardMode>::decode_all(&bytes, &u32::MAX)
-                        .map(|tx| (tx_hash, tx))
-                        .map_err(|source| CheckpointError::Transaction { tx_hash, source })
+                    SignedOps::<Unverified, StandardMode>::decode_all(
+                        &bytes,
+                        &TxDecodeContext::UNBOUNDED,
+                    )
+                    .map(|tx| (tx_hash, tx))
+                    .map_err(|source| CheckpointError::Transaction { tx_hash, source })
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Self {
@@ -253,12 +257,12 @@ mod v1 {
     }
 
     fn builder_of(tx_hash: TxHash, ops: &[Vec<u8>]) -> Result<MantleTxBuilder, CheckpointError> {
-        // Admitted under the limits of their day, so none is applied on the
-        // way back.
+        // Canonical bytes are in the master layout, admitted under the limits
+        // of their day, so none is applied on the way back.
         let ops = ops
             .iter()
             .map(|bytes| {
-                Op::decode_all(bytes, &u32::MAX)
+                Op::decode_all(bytes, &TxDecodeContext::UNBOUNDED)
                     .map_err(|source| CheckpointError::PreFund { tx_hash, source })
             })
             .collect::<Result<Vec<_>, _>>()?;
