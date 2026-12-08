@@ -143,9 +143,8 @@ mod v1 {
         type Error = CheckpointError;
 
         fn try_from(checkpoint: Checkpoint) -> Result<Self, Self::Error> {
-            // Canonical bytes are in the master layout. The sequencer admitted
-            // these txs under the limits of their day, so none is applied on
-            // the way back.
+            // The sequencer admitted these txs under the limits of their day,
+            // so none is applied on the way back.
             let pending_txs = checkpoint
                 .pending_txs
                 .into_iter()
@@ -257,8 +256,8 @@ mod v1 {
     }
 
     fn builder_of(tx_hash: TxHash, ops: &[Vec<u8>]) -> Result<MantleTxBuilder, CheckpointError> {
-        // Canonical bytes are in the master layout, admitted under the limits
-        // of their day, so none is applied on the way back.
+        // Admitted under the limits of their day, so none is applied on the
+        // way back.
         let ops = ops
             .iter()
             .map(|bytes| {
