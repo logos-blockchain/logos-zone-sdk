@@ -132,8 +132,9 @@ fn assert_is_fixture(checkpoint: &SequencerCheckpoint, last_msg_id: MsgId) {
     assert!(checkpoint.funding[1].pre_fund.is_none());
 }
 
-/// The bytes of `fixture` after its message id, in version 0's layout.
-const V0_BODY: &str = "\
+/// The bytes of `fixture` after its message id, in the layout of the
+/// unversioned checkpoints the SDK wrote before version 1, which are not read.
+const UNVERSIONED_BODY: &str = "\
     010000000000000076f61375d81d2cddaecf88fc33ce8347c7218b7abbad1458\
     5053c6125a178767cd0000000000000011111111111111111111111111111111\
     1111111111111111111111111111111101110707070707070707070707070707\
@@ -200,38 +201,17 @@ const V1_BODY: &str = "\
     00000000000000000000010a0000000000000009000000000000000000000000\
     0000000000000000000000000000000000000011111111111111111111111111\
     11111111111111111111111111111111111111290000000000000000";
-const V1_ENVELOPE: &str = "4c5a43500100";
+/// Version 1's variant index.
+const V1_TAG: &str = "00000000";
 const MSG_ID_42: &str = "4242424242424242424242424242424242424242424242424242424242424242";
-/// `b"LZCP\x01\x00AAAAAAAAAAAAAAAAAAAAAAAAAA"`, a message id that starts
-/// with the magic and version 1.
-const MSG_ID_SPELLING_THE_MAGIC: &str =
-    "4c5a435001004141414141414141414141414141414141414141414141414141";
+const MSG_ID_ROOT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn bytes(hex: &[&str]) -> Vec<u8> {
     hex::decode(hex.concat()).expect("fixture is hex")
 }
 
-fn v0_bytes(msg_id: &str) -> Vec<u8> {
-    bytes(&[msg_id, V0_BODY])
-}
-
 fn v1_bytes() -> Vec<u8> {
-    bytes(&[V1_ENVELOPE, MSG_ID_42, V1_BODY])
-}
-
-#[test]
-fn version_0_bytes_decode() {
-    let checkpoint = from_bytes(&v0_bytes(MSG_ID_42)).unwrap();
-    assert_is_fixture(&checkpoint, MsgId::from([0x42; 32]));
-}
-
-#[test]
-fn version_0_bytes_spelling_the_magic_decode() {
-    let checkpoint = from_bytes(&v0_bytes(MSG_ID_SPELLING_THE_MAGIC)).unwrap();
-    assert_is_fixture(
-        &checkpoint,
-        MsgId::from(*b"LZCP\x01\x00AAAAAAAAAAAAAAAAAAAAAAAAAA"),
-    );
+    bytes(&[V1_TAG, MSG_ID_42, V1_BODY])
 }
 
 #[test]
@@ -241,11 +221,9 @@ fn version_1_bytes_decode() {
 }
 
 #[test]
-fn current_bytes_carry_the_envelope_and_round_trip() {
+fn current_bytes_are_version_1_and_round_trip() {
     let bytes = to_bytes(&fixture(MsgId::from([0x42; 32]))).unwrap();
     assert_eq!(bytes, v1_bytes());
-    assert_eq!(&bytes[..4], b"LZCP");
-    assert_eq!(bytes[4..6], CURRENT_VERSION.to_le_bytes());
 
     let decoded = from_bytes(&bytes).unwrap();
     assert_is_fixture(&decoded, MsgId::from([0x42; 32]));
@@ -254,21 +232,24 @@ fn current_bytes_carry_the_envelope_and_round_trip() {
 
 #[test]
 fn a_newer_version_is_refused() {
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&9u16.to_le_bytes());
+    let mut bytes = 9u32.to_le_bytes().to_vec();
     bytes.extend_from_slice(&[0; 8]);
     assert!(matches!(
         from_bytes(&bytes),
-        Err(CheckpointError::UnknownVersion(9))
+        Err(CheckpointError::Decode(_))
     ));
 }
 
+/// An unversioned checkpoint is refused whatever its message id, including
+/// the root id, whose first bytes spell version 1's tag.
 #[test]
-fn bytes_of_no_version_are_refused() {
-    assert!(matches!(
-        from_bytes(&[0xff; 7]),
-        Err(CheckpointError::Decode { version: 0, .. })
-    ));
+fn unversioned_bytes_are_refused() {
+    for msg_id in [MSG_ID_42, MSG_ID_ROOT] {
+        assert!(matches!(
+            from_bytes(&bytes(&[msg_id, UNVERSIONED_BODY])),
+            Err(CheckpointError::Decode(_))
+        ));
+    }
 }
 
 #[test]
@@ -276,9 +257,7 @@ fn a_pending_tx_that_does_not_decode_is_an_error() {
     let tx_hash = TxHash([0x22; 32]);
     let mut checkpoint = v1::Checkpoint::try_from(&fixture(MsgId::root())).unwrap();
     checkpoint.pending_txs = vec![(tx_hash, vec![0xff; 3])];
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&CURRENT_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&checkpoint.to_bytes().unwrap());
+    let bytes = Checkpoint::V1(checkpoint).to_bytes().unwrap();
 
     assert!(matches!(
         from_bytes(&bytes),
@@ -291,9 +270,7 @@ fn a_pre_fund_that_does_not_decode_is_an_error() {
     let mut checkpoint = v1::Checkpoint::try_from(&fixture(MsgId::root())).unwrap();
     let tx_hash = checkpoint.funding[0].tx_hash;
     checkpoint.funding[0].pre_fund = Some(vec![vec![0xff; 3]]);
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&CURRENT_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&checkpoint.to_bytes().unwrap());
+    let bytes = Checkpoint::V1(checkpoint).to_bytes().unwrap();
 
     assert!(matches!(
         from_bytes(&bytes),

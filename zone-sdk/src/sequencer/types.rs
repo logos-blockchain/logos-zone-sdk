@@ -45,8 +45,8 @@ const DEFAULT_STALE_REFUND_SLOTS: u64 = 30;
 const DEFAULT_BACKFILL_BATCH_SLOTS: u64 = 100;
 
 /// Checkpoint for stop/resume functionality. Stored as the bytes of
-/// [`Self::to_bytes`], which [`Self::from_bytes`] reads in every version ever
-/// written.
+/// [`Self::to_bytes`], which [`Self::from_bytes`] reads in every version
+/// ever written by it.
 #[derive(Debug, Clone)]
 pub struct SequencerCheckpoint {
     /// Last message ID for chain continuity.
@@ -74,6 +74,7 @@ impl SequencerCheckpoint {
     }
 
     /// Decode bytes written by [`Self::to_bytes`] of this or any earlier SDK.
+    /// The checkpoints stored before the SDK versioned them are refused.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CheckpointError> {
         checkpoint::from_bytes(bytes)
     }
