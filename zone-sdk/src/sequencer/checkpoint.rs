@@ -38,11 +38,21 @@ pub enum CheckpointError {
         #[source]
         source: DecodeError,
     },
+    #[error("decoding the pre-fund of {tx_hash}: {source}")]
+    PreFund {
+        tx_hash: TxHash,
+        #[source]
+        source: DecodeError,
+    },
+    /// A pre-fund carries channel ops alone: the node adds the fee transfer
+    /// and its inputs when it funds them.
+    #[error("the pre-fund of {tx_hash} is not channel ops alone")]
+    PreFundNotChannelOps { tx_hash: TxHash },
 }
 
 /// Encode `checkpoint` in the current version, behind the envelope.
 pub(super) fn to_bytes(checkpoint: &SequencerCheckpoint) -> Result<Vec<u8>, CheckpointError> {
-    let payload = v1::Checkpoint::from(checkpoint)
+    let payload = v1::Checkpoint::try_from(checkpoint)?
         .to_bytes()
         .map_err(CheckpointError::Encode)?;
     let mut bytes = Vec::with_capacity(MAGIC.len() + size_of::<u16>() + payload.len());
@@ -188,39 +198,29 @@ mod v0 {
             }
         }
     }
-
-    impl From<&types::PendingFunding> for PendingFunding {
-        fn from(funding: &types::PendingFunding) -> Self {
-            Self {
-                tx_hash: funding.tx_hash,
-                funded_at: funding.funded_at,
-                pre_fund: funding.pre_fund.clone(),
-            }
-        }
-    }
 }
 
-/// Version 1: pending txs as their canonical encoding, which the node's
-/// decoder reads whatever its own type layout becomes. Notes and fundings
-/// keep version 0's layout.
+/// Version 1: pending txs and pre-funds as canonical encodings, which the
+/// node's decoder reads whatever its own type layout becomes. A pre-fund is
+/// its channel ops alone: the node adds the fee transfer and its inputs when
+/// it funds them. Notes keep version 0's layout.
 mod v1 {
     use lb_binary_codec::canonical::{BinaryDecode as _, BinaryEncode as _};
     use lb_common_http_client::Slot;
     use lb_core::{
+        era::ForkDigest,
         header::HeaderId,
         mantle::{
-            SignedOps,
+            Op, OpRef, SignedOps,
             ledger::verification_mode::StandardMode,
             ops::channel::MsgId,
-            transactions::{TxHash, states::Unverified},
+            traits::MantleTx as _,
+            transactions::{MantleTxBuilder, TxHash, states::Unverified},
         },
     };
     use serde::{Deserialize, Serialize};
 
-    use super::{
-        CheckpointError,
-        v0::{ChannelNote, PendingFunding},
-    };
+    use super::{CheckpointError, v0::ChannelNote};
     use crate::sequencer::types;
 
     #[derive(Serialize, Deserialize)]
@@ -235,9 +235,19 @@ mod v1 {
         pub funding: Vec<PendingFunding>,
     }
 
-    impl From<&types::SequencerCheckpoint> for Checkpoint {
-        fn from(checkpoint: &types::SequencerCheckpoint) -> Self {
-            Self {
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct PendingFunding {
+        pub tx_hash: TxHash,
+        pub funded_at: Slot,
+        /// The pre-fund's channel ops, each in its canonical encoding.
+        pub pre_fund: Option<Vec<Vec<u8>>>,
+    }
+
+    impl TryFrom<&types::SequencerCheckpoint> for Checkpoint {
+        type Error = CheckpointError;
+
+        fn try_from(checkpoint: &types::SequencerCheckpoint) -> Result<Self, Self::Error> {
+            Ok(Self {
                 last_msg_id: checkpoint.last_msg_id,
                 pending_txs: checkpoint
                     .pending_txs
@@ -248,8 +258,12 @@ mod v1 {
                 lib_slot: checkpoint.lib_slot,
                 channel_notes: checkpoint.channel_notes.iter().map(Into::into).collect(),
                 finalized_config: checkpoint.finalized_config,
-                funding: checkpoint.funding.iter().map(Into::into).collect(),
-            }
+                funding: checkpoint
+                    .funding
+                    .iter()
+                    .map(PendingFunding::try_from)
+                    .collect::<Result<_, _>>()?,
+            })
         }
     }
 
@@ -279,9 +293,84 @@ mod v1 {
                     .map(Into::into)
                     .collect(),
                 finalized_config: checkpoint.finalized_config,
-                funding: checkpoint.funding.into_iter().map(Into::into).collect(),
+                funding: checkpoint
+                    .funding
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
             })
         }
+    }
+
+    impl TryFrom<&types::PendingFunding> for PendingFunding {
+        type Error = CheckpointError;
+
+        fn try_from(funding: &types::PendingFunding) -> Result<Self, Self::Error> {
+            Ok(Self {
+                tx_hash: funding.tx_hash,
+                funded_at: funding.funded_at,
+                pre_fund: funding
+                    .pre_fund
+                    .as_ref()
+                    .map(|builder| channel_ops(funding.tx_hash, builder))
+                    .transpose()?,
+            })
+        }
+    }
+
+    impl TryFrom<PendingFunding> for types::PendingFunding {
+        type Error = CheckpointError;
+
+        fn try_from(funding: PendingFunding) -> Result<Self, Self::Error> {
+            Ok(Self {
+                tx_hash: funding.tx_hash,
+                funded_at: funding.funded_at,
+                pre_fund: funding
+                    .pre_fund
+                    .map(|ops| builder_of(funding.tx_hash, &ops))
+                    .transpose()?,
+            })
+        }
+    }
+
+    /// The canonical encoding of each of `builder`'s ops, which must be
+    /// channel ops alone.
+    fn channel_ops(
+        tx_hash: TxHash,
+        builder: &MantleTxBuilder,
+    ) -> Result<Vec<Vec<u8>>, CheckpointError> {
+        let not_channel_ops = || CheckpointError::PreFundNotChannelOps { tx_hash };
+        if !builder.ledger_inputs().is_empty() || !builder.channel_multi_sig_proofs().is_empty() {
+            return Err(not_channel_ops());
+        }
+        // The digest is not part of what is stored: the ops are encoded one
+        // by one, and a transfer is the fee the node adds, never a pre-fund.
+        let tx = builder
+            .clone()
+            .build(ForkDigest::from([0; 32]))
+            .map_err(|_| not_channel_ops())?;
+        tx.op_refs()
+            .into_iter()
+            .map(|op| match op {
+                OpRef::Transfer(_) => Err(not_channel_ops()),
+                op => Ok(op.encode_to_vec()),
+            })
+            .collect()
+    }
+
+    fn builder_of(tx_hash: TxHash, ops: &[Vec<u8>]) -> Result<MantleTxBuilder, CheckpointError> {
+        // Admitted under the limits of their day, so none is applied on the
+        // way back.
+        let ops = ops
+            .iter()
+            .map(|bytes| {
+                Op::decode_all(bytes, &u32::MAX)
+                    .map_err(|source| CheckpointError::PreFund { tx_hash, source })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        MantleTxBuilder::new()
+            .extend_ops(ops)
+            .map_err(|_| CheckpointError::PreFundNotChannelOps { tx_hash })
     }
 }
 
