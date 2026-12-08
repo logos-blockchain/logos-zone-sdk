@@ -8,7 +8,7 @@
 //! back with [`from_bytes`].
 
 use lb_binary_codec::canonical::{BinaryDecode as _, BinaryEncode as _, DecodeError};
-use lb_core::mantle::transactions::Ops;
+use lb_core::mantle::transactions::{Ops, TxDecodeContext};
 
 /// The layout of a transaction bound to a fork digest.
 const FORK_DIGEST_LAYOUT: u8 = 0;
@@ -41,7 +41,7 @@ pub fn to_bytes(tx: &Ops) -> Vec<u8> {
 pub fn from_bytes(bytes: &[u8]) -> Result<Ops, TxBytesError> {
     let (layout, canonical) = bytes.split_first().ok_or(TxBytesError::NoLayout)?;
     match *layout {
-        FORK_DIGEST_LAYOUT => Ok(Ops::decode_all(canonical, &u32::MAX)?),
+        FORK_DIGEST_LAYOUT => Ok(Ops::decode_all(canonical, &TxDecodeContext::UNBOUNDED)?),
         layout => Err(TxBytesError::UnknownLayout(layout)),
     }
 }
