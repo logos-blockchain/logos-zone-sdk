@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use lb_common_http_client::{ApiBlock, ProcessedBlockEvent, Slot};
 use lb_core::{
@@ -1143,6 +1146,74 @@ pub(super) fn orphans_from_shed(
         Displaced::Own(tx) => orphan_from_shed(*tx),
         Displaced::Other(tx) => classify_shed_other(tx, channel_id),
     })
+}
+
+/// `entries` with every parent ahead of the entries chained on a message or
+/// config it leaves, in the given order otherwise.
+pub(super) fn parent_first(
+    entries: Vec<ChannelUpdateTx>,
+    channel_id: ChannelId,
+) -> Vec<ChannelUpdateTx> {
+    let lineages: Vec<_> = entries
+        .iter()
+        .map(|entry| lineage_ids(entry, channel_id))
+        .collect();
+    let producers: HashMap<MsgId, usize> = lineages
+        .iter()
+        .enumerate()
+        .flat_map(|(at, (produced, _))| produced.iter().map(move |id| (*id, at)))
+        .collect();
+    let mut placed = vec![false; entries.len()];
+    let mut order = Vec::with_capacity(entries.len());
+    for at in 0..entries.len() {
+        place(at, &lineages, &producers, &mut placed, &mut order);
+    }
+    let mut slots: Vec<Option<ChannelUpdateTx>> = entries.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|at| slots[at].take().expect("each entry is placed once"))
+        .collect()
+}
+
+/// Place entry `at` after the parents it chains on. An entry is marked
+/// before its parents are visited, so a loop ends where it started.
+fn place(
+    at: usize,
+    lineages: &[(Vec<MsgId>, Vec<MsgId>)],
+    producers: &HashMap<MsgId, usize>,
+    placed: &mut [bool],
+    order: &mut Vec<usize>,
+) {
+    if placed[at] {
+        return;
+    }
+    placed[at] = true;
+    for parent in &lineages[at].1 {
+        if let Some(&producer) = producers.get(parent) {
+            place(producer, lineages, producers, placed, order);
+        }
+    }
+    order.push(at);
+}
+
+/// The message and config ids `entry` leaves for the channel, and the ones
+/// it chains on.
+fn lineage_ids(entry: &ChannelUpdateTx, channel_id: ChannelId) -> (Vec<MsgId>, Vec<MsgId>) {
+    match entry {
+        ChannelUpdateTx::Config(tx) | ChannelUpdateTx::Custom(tx) => {
+            channel_inscriptions(tx, channel_id)
+                .into_iter()
+                .chain(channel_configs(tx, channel_id))
+                .map(|info| (info.this_msg, info.parent_msg))
+                .unzip()
+        }
+        typed => {
+            let info = typed
+                .inscription()
+                .expect("a typed entry carries its inscription");
+            (vec![info.this_msg], vec![info.parent_msg])
+        }
+    }
 }
 
 /// True iff this tx contains any op that advances our channel's tip pointer
