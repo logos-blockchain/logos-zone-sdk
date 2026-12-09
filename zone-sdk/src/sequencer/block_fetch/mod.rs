@@ -98,7 +98,7 @@ pub(super) fn common_prefix(
         .channel_view_txs(tip, &before.finalized_now)
         .into_iter()
         .filter(|tx| {
-            let mut ids = update_tx_msg_ids(tx, channel_id).peekable();
+            let mut ids = lineage_ids(tx, channel_id).map(|(id, _)| id).peekable();
             if ids.peek().is_some() {
                 ids.any(|id| before.old_msgs.contains(&id))
             } else {
@@ -496,30 +496,6 @@ pub fn channel_inscriptions(
         }
     }
     entries
-}
-
-/// The message and config ids an update entry carries for `channel_id`.
-fn update_tx_msg_ids(
-    tx: &ChannelUpdateTx,
-    channel_id: ChannelId,
-) -> impl Iterator<Item = MsgId> + '_ {
-    let typed = tx.inscription().map(|info| info.this_msg);
-    let opaque = match tx {
-        ChannelUpdateTx::Config(signed) | ChannelUpdateTx::Custom(signed) => {
-            let mut ids: Vec<MsgId> = channel_inscriptions(signed, channel_id)
-                .iter()
-                .map(|info| info.this_msg)
-                .collect();
-            ids.extend(
-                channel_configs(signed, channel_id)
-                    .iter()
-                    .map(|info| info.this_msg),
-            );
-            ids
-        }
-        _ => Vec::new(),
-    };
-    typed.into_iter().chain(opaque)
 }
 
 /// A tx's config-lineage entries for `channel_id`, in op order.
@@ -1154,14 +1130,14 @@ pub(super) fn parent_first(
     entries: Vec<ChannelUpdateTx>,
     channel_id: ChannelId,
 ) -> Vec<ChannelUpdateTx> {
-    let lineages: Vec<_> = entries
+    let lineages: Vec<Vec<(MsgId, MsgId)>> = entries
         .iter()
-        .map(|entry| lineage_ids(entry, channel_id))
+        .map(|entry| lineage_ids(entry, channel_id).collect())
         .collect();
     let producers: HashMap<MsgId, usize> = lineages
         .iter()
         .enumerate()
-        .flat_map(|(at, (produced, _))| produced.iter().map(move |id| (*id, at)))
+        .flat_map(|(at, lineage)| lineage.iter().map(move |(id, _)| (*id, at)))
         .collect();
     let mut placed = vec![false; entries.len()];
     let mut order = Vec::with_capacity(entries.len());
@@ -1179,7 +1155,7 @@ pub(super) fn parent_first(
 /// before its parents are visited, so a loop ends where it started.
 fn place(
     at: usize,
-    lineages: &[(Vec<MsgId>, Vec<MsgId>)],
+    lineages: &[Vec<(MsgId, MsgId)>],
     producers: &HashMap<MsgId, usize>,
     placed: &mut [bool],
     order: &mut Vec<usize>,
@@ -1188,7 +1164,7 @@ fn place(
         return;
     }
     placed[at] = true;
-    for parent in &lineages[at].1 {
+    for (_, parent) in &lineages[at] {
         if let Some(&producer) = producers.get(parent) {
             place(producer, lineages, producers, placed, order);
         }
@@ -1196,24 +1172,26 @@ fn place(
     order.push(at);
 }
 
-/// The message and config ids `entry` leaves for the channel, and the ones
-/// it chains on.
-fn lineage_ids(entry: &ChannelUpdateTx, channel_id: ChannelId) -> (Vec<MsgId>, Vec<MsgId>) {
-    match entry {
+/// Each message or config id `entry` leaves for the channel, paired with the
+/// one it chains on.
+fn lineage_ids(
+    entry: &ChannelUpdateTx,
+    channel_id: ChannelId,
+) -> impl Iterator<Item = (MsgId, MsgId)> + '_ {
+    let typed = entry
+        .inscription()
+        .map(|info| (info.this_msg, info.parent_msg));
+    let opaque: Vec<_> = match entry {
         ChannelUpdateTx::Config(tx) | ChannelUpdateTx::Custom(tx) => {
             channel_inscriptions(tx, channel_id)
                 .into_iter()
                 .chain(channel_configs(tx, channel_id))
                 .map(|info| (info.this_msg, info.parent_msg))
-                .unzip()
+                .collect()
         }
-        typed => {
-            let info = typed
-                .inscription()
-                .expect("a typed entry carries its inscription");
-            (vec![info.this_msg], vec![info.parent_msg])
-        }
-    }
+        _ => Vec::new(),
+    };
+    typed.into_iter().chain(opaque)
 }
 
 /// True iff this tx contains any op that advances our channel's tip pointer
