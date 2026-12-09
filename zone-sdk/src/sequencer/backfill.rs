@@ -7,18 +7,28 @@ use std::num::NonZero;
 
 use lb_common_http_client::{ChainServiceInfo, EraTiming as ReportedEraTiming, Slot, TimeInfo};
 use lb_core::mantle::ops::channel::MsgId;
-use lb_time::era::{EraEntriesAfterGenesis, EraTiming, EraTimingSchedule};
+use lb_time::{
+    Era,
+    era::{EraEntriesAfterGenesis, EraTiming, EraTimingSchedule},
+};
 use tracing::{debug, error, info, warn};
 
 use super::{
     TARGET,
     block_fetch::{fetch_and_process_blocks, landed_msg_ids},
     slot_clock::SlotClock,
-    state::TxState,
+    state::{TxLimits, TxState},
     types::{ChannelUpdate, Error, Event, FinalizedOp},
     zone_sequencer::ZoneSequencer,
 };
 use crate::adapter;
+
+/// The limits of one era, as the node reports them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EraLimits {
+    pub era: Era,
+    pub limits: TxLimits,
+}
 
 impl<Node> ZoneSequencer<Node>
 where
@@ -189,6 +199,22 @@ where
                 return false;
             }
         };
+        let eras = match era_schedule(&timing_info) {
+            Ok(eras) => eras,
+            Err(err) => {
+                warn!(target: TARGET, "Invalid time info from node: {err}");
+                self.wait_reconnect_delay().await;
+                return false;
+            }
+        };
+        match Self::fetch_limits(&self.node, &eras).await {
+            Ok(limits) => self.limits = Some(limits),
+            Err(err) => {
+                warn!(target: TARGET, "Failed to fetch the node's limits: {err}");
+                self.wait_reconnect_delay().await;
+                return false;
+            }
+        }
         match self.node.consensus_info().await {
             Ok(ChainServiceInfo {
                 cryptarchia_info, ..
@@ -205,15 +231,8 @@ where
                 if self.state.is_none() {
                     self.state = Some(TxState::new(cryptarchia_info.lib, MsgId::root()));
                 }
-                let slot_clock =
-                    match Self::build_initial_slot_clock(cryptarchia_info.slot, &timing_info) {
-                        Ok(clock) => clock,
-                        Err(err) => {
-                            warn!(target: TARGET, "Invalid time info from node: {err}");
-                            self.wait_reconnect_delay().await;
-                            return false;
-                        }
-                    };
+                let mut slot_clock = SlotClock::from_era_schedule(eras);
+                slot_clock.observe_slot(cryptarchia_info.slot);
                 self.slot_clock = Some(slot_clock);
                 self.publish_channel_view();
                 true
@@ -226,20 +245,28 @@ where
         }
     }
 
-    /// Takes the node's era schedule again into the slot clock, which keeps the
-    /// slot it last observed. The node may have been upgraded with another
-    /// schedule while the sequencer was disconnected, an era postponed for
-    /// example.
+    /// Takes the node's era schedule and limits again, into the slot clock,
+    /// which keeps the slot it last observed. The node may have been upgraded
+    /// with another schedule while the sequencer was disconnected, an era
+    /// postponed for example.
     async fn refresh_era_schedule(&mut self) -> bool {
-        let eras = match self.node.time_info().await {
-            Ok(timing_info) => era_schedule(&timing_info),
-            Err(err) => Err(Error::Network(format!("failed to fetch time info: {err}"))),
-        };
-        match eras {
-            Ok(eras) => {
+        let refreshed = async {
+            let timing_info = self
+                .node
+                .time_info()
+                .await
+                .map_err(|err| Error::Network(format!("failed to fetch time info: {err}")))?;
+            let eras = era_schedule(&timing_info)?;
+            let limits = Self::fetch_limits(&self.node, &eras).await?;
+            Ok::<_, Error>((eras, limits))
+        }
+        .await;
+        match refreshed {
+            Ok((eras, limits)) => {
                 if let Some(slot_clock) = self.slot_clock.as_mut() {
                     slot_clock.set_era_schedule(eras);
                 }
+                self.limits = Some(limits);
                 true
             }
             Err(err) => {
@@ -250,13 +277,37 @@ where
         }
     }
 
-    fn build_initial_slot_clock(
-        observed_slot: Slot,
-        timing_info: &TimeInfo,
-    ) -> Result<SlotClock, Error> {
-        let mut slot_clock = SlotClock::from_era_schedule(era_schedule(timing_info)?);
-        slot_clock.observe_slot(observed_slot);
-        Ok(slot_clock)
+    /// The node's current limits, with the era they are of under `eras`.
+    async fn fetch_limits(node: &Node, eras: &EraTimingSchedule) -> Result<EraLimits, Error> {
+        let limits = node
+            .limits()
+            .await
+            .map_err(|err| Error::Network(format!("failed to fetch the node's limits: {err}")))?;
+        Ok(EraLimits {
+            era: eras.at_slot(Slot::from(limits.slot)).era,
+            limits: TxLimits::from(&limits),
+        })
+    }
+
+    /// Takes the node's limits again when a block at `tip_slot` is the first
+    /// seen in an era other than the one the held limits are of. A failed
+    /// fetch keeps the held limits for the next block to retry.
+    pub(super) async fn refresh_limits_at(&mut self, tip_slot: Slot) {
+        let Some(eras) = self.slot_clock.as_ref().map(SlotClock::era_schedule) else {
+            return;
+        };
+        if self
+            .limits
+            .is_some_and(|held| held.era == eras.at_slot(tip_slot).era)
+        {
+            return;
+        }
+        match Self::fetch_limits(&self.node, eras).await {
+            Ok(limits) => self.limits = Some(limits),
+            Err(err) => {
+                warn!(target: TARGET, "Failed to fetch the node's limits for the new era: {err}");
+            }
+        }
     }
 
     async fn open_block_stream(&mut self) -> bool {

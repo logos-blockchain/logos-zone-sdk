@@ -116,11 +116,29 @@ pub struct MockNode {
     pub events: HashMap<HeaderId, Events>,
     /// Receives the priority-fee percentages from funding requests.
     pub funding_priority_fees: Option<mpsc::Sender<u64>>,
-    /// Served by `time_info()`: a single era from `genesis_time`, with slots
-    /// of `slot_duration` in epochs of `slots_per_epoch` slots.
+    /// Served by `time_info()`: a first era from `genesis_time`, with slots
+    /// of `slot_duration` in epochs of `slots_per_epoch` slots, then
+    /// `later_eras`, keyed by the epoch each starts at.
     pub slot_duration: core::time::Duration,
     pub slots_per_epoch: NonZero<u64>,
     pub genesis_time: time::UtcDateTime,
+    pub later_eras: BTreeMap<u32, EraTiming>,
+    /// Successive `limits()` calls consume these; the last is reused once the
+    /// queue would run dry.
+    pub limits: Arc<Mutex<VecDeque<LimitsResponseBody>>>,
+    /// How many `limits()` calls fail before `limits` is served normally.
+    pub limits_failures: Arc<AtomicUsize>,
+}
+
+/// Limits nothing breaks, of the era of slot 0.
+#[must_use]
+pub fn unbounded_limits() -> LimitsResponseBody {
+    LimitsResponseBody {
+        slot: 0,
+        max_transactions: u16::MAX,
+        max_transactions_size: u32::MAX,
+        max_op_data_size: u32::MAX,
+    }
 }
 
 impl Default for MockNode {
@@ -149,6 +167,9 @@ impl Default for MockNode {
             slot_duration: core::time::Duration::from_secs(1),
             slots_per_epoch: NonZero::new(1_000).unwrap(),
             genesis_time: time::UtcDateTime::UNIX_EPOCH,
+            later_eras: BTreeMap::new(),
+            limits: Arc::new(Mutex::new(VecDeque::from([unbounded_limits()]))),
+            limits_failures: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -196,26 +217,46 @@ impl adapter::Node for MockNode {
     }
 
     async fn limits(&self) -> Result<LimitsResponseBody, lb_common_http_client::Error> {
-        Ok(LimitsResponseBody {
-            slot: 0,
-            max_transactions: u16::MAX,
-            max_transactions_size: u32::MAX,
-            max_op_data_size: u32::MAX,
+        if self
+            .limits_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(lb_common_http_client::Error::Client(
+                "limits fetch failed".to_owned(),
+            ));
+        }
+        let mut queue = self.limits.lock().expect("mock limits lock");
+        Ok(if queue.len() > 1 {
+            queue.pop_front().expect("len checked")
+        } else {
+            queue
+                .front()
+                .map_or_else(unbounded_limits, |limits| LimitsResponseBody {
+                    slot: limits.slot,
+                    max_transactions: limits.max_transactions,
+                    max_transactions_size: limits.max_transactions_size,
+                    max_op_data_size: limits.max_op_data_size,
+                })
         })
     }
 
     async fn time_info(&self) -> Result<TimeInfo, lb_common_http_client::Error> {
+        let mut era_timings = self.later_eras.clone();
+        era_timings.insert(
+            0,
+            EraTiming {
+                slot_duration: self.slot_duration,
+                slots_per_epoch: self.slots_per_epoch,
+            },
+        );
         Ok(TimeInfo {
             genesis_time: self.genesis_time,
             current_slot: 0,
             current_epoch: 0,
-            era_timings: BTreeMap::from([(
-                0,
-                EraTiming {
-                    slot_duration: self.slot_duration,
-                    slots_per_epoch: self.slots_per_epoch,
-                },
-            )]),
+            era_timings,
         })
     }
 

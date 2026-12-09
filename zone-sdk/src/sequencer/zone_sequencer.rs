@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     TARGET,
+    backfill::EraLimits,
     block_fetch::{channel_configs, channel_inscriptions, classify_channel_tx},
     block_states::{ChannelTxKind, SharedTx},
     channel_wallet::select_channel_notes,
@@ -77,6 +78,8 @@ pub struct ZoneSequencer<Node> {
     pub(super) lib_slot: Slot,
     pub(super) last_msg_id: MsgId,
     pub(super) slot_clock: Option<SlotClock>,
+    /// The limits of the era the chain is in, fetched as the era changes.
+    pub(super) limits: Option<EraLimits>,
     pub(super) channel_state: Option<ChannelState>,
     pub(super) own_key_index: Option<u16>,
 
@@ -340,6 +343,7 @@ where
             lib_slot,
             last_msg_id,
             slot_clock: None,
+            limits: None,
             channel_state: None,
             own_key_index: None,
             blocks_stream: None,

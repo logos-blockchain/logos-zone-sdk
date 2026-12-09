@@ -1,4 +1,11 @@
-use std::{collections::HashSet, num::NonZero, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZero,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use lb_core::{
     header::HeaderId,
@@ -20,6 +27,7 @@ use lb_core::{
         transactions::{OpProofs, Ops, TxList, states::Unverified},
     },
 };
+use lb_http_api_common::bodies::mantle::LimitsResponseBody;
 use lb_key_management_system_service::keys::{Ed25519Key, ZkKey};
 use num_bigint::BigUint;
 use rand::{RngCore as _, thread_rng};
@@ -37,7 +45,8 @@ use super::{
 };
 use crate::test_support::{
     FORK_DIGEST, MockNode, StreamEnd, StreamScript, api_block, funding_config, header_id,
-    inscribe_op, live_event, scripts, single_key_channel_state, unverified_tx_with_ops,
+    inscribe_op, live_event, scripts, single_key_channel_state, unbounded_limits,
+    unverified_tx_with_ops,
 };
 
 #[must_use]
@@ -506,6 +515,251 @@ async fn stale_publish_is_refunded() {
         checkpoint.funding[0].funded_at,
         Slot::from(8),
         "the checkpoint was republished after the re-fund"
+    );
+}
+
+/// A checkpoint holding one pending inscription of `payload` on the root.
+fn checkpoint_with_pending(channel_id: ChannelId, payload: &[u8]) -> SequencerCheckpoint {
+    let op = inscribe_op(channel_id, MsgId::root(), payload);
+    let last_msg_id = op.id();
+    let tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(op)]);
+    SequencerCheckpoint {
+        last_msg_id,
+        pending_txs: vec![(tx.hash(), tx)],
+        lib: header_id(0),
+        lib_slot: Slot::genesis(),
+        channel_notes: Vec::new(),
+        finalized_config: MsgId::root(),
+        funding: Vec::new(),
+    }
+}
+
+/// The hashes each of the next `count` live channel updates orphans.
+async fn orphaned_per_block<Node>(
+    sequencer: &mut ZoneSequencer<Node>,
+    count: usize,
+) -> Vec<Vec<TxHash>>
+where
+    Node: adapter::Node + Clone + Send + Sync + 'static,
+{
+    let mut per_block = Vec::new();
+    while per_block.len() < count {
+        if let Event::BlocksProcessed { channel_update, .. } = sequencer.next_event().await {
+            per_block.push(match channel_update {
+                ChannelUpdate::Extension { .. } => Vec::new(),
+                ChannelUpdate::Conflict { orphaned, .. } => {
+                    orphaned.iter().map(ChannelUpdateTx::tx_hash).collect()
+                }
+            });
+        }
+    }
+    per_block
+}
+
+/// The limits are fetched at startup: a restored pending tx that breaks
+/// them is orphaned on the first block.
+#[tokio::test]
+async fn a_restored_entry_over_the_limits_is_orphaned_on_the_first_block() {
+    let channel_id = ChannelId::from([0; 32]);
+    let checkpoint = checkpoint_with_pending(channel_id, b"too long");
+    let tx_hash = checkpoint.pending_txs[0].0;
+    let node = MockNode {
+        limits: Arc::new(Mutex::new(VecDeque::from([LimitsResponseBody {
+            max_op_data_size: 4,
+            ..unbounded_limits()
+        }]))),
+        ..MockNode::default()
+    };
+    let mut sequencer = ZoneSequencer::init_with_config(
+        channel_id,
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        SequencerConfig::new(funding_config()),
+        Some(checkpoint),
+    );
+
+    let orphaned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        orphaned_per_block(&mut sequencer, 1),
+    )
+    .await
+    .expect("the first block is processed");
+
+    assert_eq!(orphaned, vec![vec![tx_hash]]);
+}
+
+/// The limits are fetched again on the first block of another era and not
+/// before: a pending tx that breaks the new era's limits is orphaned on that
+/// block.
+#[tokio::test]
+async fn limits_are_fetched_again_on_the_first_block_of_a_new_era() {
+    let channel_id = ChannelId::from([0; 32]);
+    let checkpoint = checkpoint_with_pending(channel_id, b"too long");
+    let tx_hash = checkpoint.pending_txs[0].0;
+    // Era 1 starts at epoch 1, slot 1000.
+    let b1 = api_block(1, 0, 1, Vec::new());
+    let b2 = api_block(2, 1, 2, Vec::new());
+    let b3 = api_block(3, 2, 1_001, Vec::new());
+    let node = MockNode {
+        later_eras: BTreeMap::from([(
+            1,
+            lb_common_http_client::EraTiming {
+                slot_duration: std::time::Duration::from_secs(1),
+                slots_per_epoch: NonZero::new(1_000).unwrap(),
+            },
+        )]),
+        limits: Arc::new(Mutex::new(VecDeque::from([
+            unbounded_limits(),
+            LimitsResponseBody {
+                slot: 1_001,
+                max_op_data_size: 4,
+                ..unbounded_limits()
+            },
+        ]))),
+        scripts: scripts(vec![StreamScript {
+            events: vec![live_event(&b1), live_event(&b2), live_event(&b3)],
+            then: StreamEnd::Hang,
+        }]),
+        ..MockNode::default()
+    };
+    let mut sequencer = ZoneSequencer::init_with_config(
+        channel_id,
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        SequencerConfig::new(funding_config()),
+        Some(checkpoint),
+    );
+
+    let orphaned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        orphaned_per_block(&mut sequencer, 3),
+    )
+    .await
+    .expect("three blocks are processed");
+
+    assert_eq!(
+        orphaned,
+        vec![Vec::new(), Vec::new(), vec![tx_hash]],
+        "kept through era 0, orphaned on the first block of era 1"
+    );
+}
+
+/// A failed fetch of the new era's limits keeps the held ones, and the next
+/// block fetches again.
+#[tokio::test]
+async fn a_failed_limits_fetch_keeps_the_held_limits_until_the_next_block() {
+    let channel_id = ChannelId::from([0; 32]);
+    let checkpoint = checkpoint_with_pending(channel_id, b"too long");
+    let tx_hash = checkpoint.pending_txs[0].0;
+    let b1 = api_block(1, 0, 1, Vec::new());
+    let b2 = api_block(2, 1, 1_001, Vec::new());
+    let b3 = api_block(3, 2, 1_002, Vec::new());
+    let limits_failures = Arc::new(AtomicUsize::new(0));
+    let node = MockNode {
+        later_eras: BTreeMap::from([(
+            1,
+            lb_common_http_client::EraTiming {
+                slot_duration: std::time::Duration::from_secs(1),
+                slots_per_epoch: NonZero::new(1_000).unwrap(),
+            },
+        )]),
+        limits: Arc::new(Mutex::new(VecDeque::from([
+            unbounded_limits(),
+            LimitsResponseBody {
+                slot: 1_001,
+                max_op_data_size: 4,
+                ..unbounded_limits()
+            },
+        ]))),
+        limits_failures: Arc::clone(&limits_failures),
+        scripts: scripts(vec![StreamScript {
+            events: vec![live_event(&b1), live_event(&b2), live_event(&b3)],
+            then: StreamEnd::Hang,
+        }]),
+        ..MockNode::default()
+    };
+    let mut sequencer = ZoneSequencer::init_with_config(
+        channel_id,
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        SequencerConfig::new(funding_config()),
+        Some(checkpoint),
+    );
+    // The startup fetch is done once the sequencer is ready; the next fetch,
+    // on the first block of era 1, fails.
+    loop {
+        if matches!(sequencer.next_event().await, Event::Ready) {
+            break;
+        }
+    }
+    limits_failures.store(1, Ordering::SeqCst);
+
+    let orphaned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        orphaned_per_block(&mut sequencer, 3),
+    )
+    .await
+    .expect("three blocks are processed");
+
+    assert_eq!(
+        orphaned,
+        vec![Vec::new(), Vec::new(), vec![tx_hash]],
+        "judged by the held limits while the fetch fails, by the new ones once it succeeds"
+    );
+}
+
+/// The limits are fetched again on a reconnect: the node may have changed
+/// them while the sequencer was away.
+#[tokio::test]
+async fn limits_are_fetched_again_on_a_reconnect() {
+    let channel_id = ChannelId::from([0; 32]);
+    let checkpoint = checkpoint_with_pending(channel_id, b"too long");
+    let tx_hash = checkpoint.pending_txs[0].0;
+    let b1 = api_block(1, 0, 1, Vec::new());
+    let b2 = api_block(2, 1, 2, Vec::new());
+    let node = MockNode {
+        limits: Arc::new(Mutex::new(VecDeque::from([
+            unbounded_limits(),
+            LimitsResponseBody {
+                max_op_data_size: 4,
+                ..unbounded_limits()
+            },
+        ]))),
+        scripts: scripts(vec![
+            StreamScript {
+                events: vec![live_event(&b1)],
+                then: StreamEnd::End,
+            },
+            StreamScript {
+                events: vec![live_event(&b2)],
+                then: StreamEnd::Hang,
+            },
+        ]),
+        ..MockNode::default()
+    };
+    let config = SequencerConfig {
+        reconnect_delay: std::time::Duration::from_millis(20),
+        ..SequencerConfig::new(funding_config())
+    };
+    let mut sequencer = ZoneSequencer::init_with_config(
+        channel_id,
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        config,
+        Some(checkpoint),
+    );
+
+    let orphaned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        orphaned_per_block(&mut sequencer, 2),
+    )
+    .await
+    .expect("a block on each connection is processed");
+
+    assert_eq!(
+        orphaned,
+        vec![Vec::new(), vec![tx_hash]],
+        "kept on the first connection, orphaned on the first block after the reconnect"
     );
 }
 

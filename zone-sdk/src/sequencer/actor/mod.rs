@@ -3,7 +3,7 @@
     reason = "`ZoneSequencer`'s public API lives in zone_sequencer.rs; internal handlers live here."
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lb_common_http_client::{ProcessedBlockEvent, Slot};
 use lb_core::mantle::{channel::ChannelState, ops::channel::ChannelId, transactions::hash::TxHash};
@@ -75,6 +75,8 @@ where
                 );
                 self.blocks_stream = None;
             })?;
+
+        self.refresh_limits_at(block_event.tip_slot).await;
 
         let result = handle_block_event(
             block_event,
@@ -609,13 +611,19 @@ where
             },
         );
         // The diff's entries first, then the shed pass's, in chain order.
-        let shed = match (self.state.as_mut(), self.current_tip) {
-            (Some(s), Some(tip)) => s.shed_block(
+        let BlockShed {
+            displaced,
+            config_shed,
+            expired,
+            unlandable,
+        } = match (self.state.as_mut(), self.current_tip, self.limits) {
+            (Some(s), Some(tip), Some(limits)) => s.shed_block(
                 tip,
                 self.channel_id,
                 lineage_changed,
                 self.lib_slot,
                 self.config.stale_refund_slots,
+                limits.limits,
             ),
             _ => BlockShed::default(),
         };
@@ -624,7 +632,7 @@ where
             .enumerate()
             .map(|(index, tx)| (tx.tx_hash(), index))
             .collect();
-        for tx in orphans_from_shed(shed.displaced, self.channel_id) {
+        for tx in orphans_from_shed(displaced, self.channel_id) {
             let hash = tx.tx_hash();
             if let Some(index) = positions.get(&hash) {
                 // Mirroring can displace a pending tx before the lineage diff
@@ -632,9 +640,7 @@ where
                 // diff's order, but report the complete stored shed entry.
                 orphaned[*index] = tx;
             } else {
-                if shed.expired.contains(&hash) {
-                    warn!(target: TARGET, "Pending tx {} expired unmined; orphaned", hex::encode(hash.0));
-                }
+                Self::log_shed_reason(&expired, &unlandable, hash);
                 positions.insert(hash, orphaned.len());
                 orphaned.push(tx);
             }
@@ -642,9 +648,9 @@ where
         // Publishing chains on the publish parent (channel tip + own pending
         // tail); after a config shed, on the message tip, so re-posts re-home.
         if let (Some(state), Some(tip)) = (self.state.as_ref(), self.current_tip) {
-            if !shed.expired.is_empty() {
+            if !expired.is_empty() {
                 self.last_msg_id = state.publish_parent(tip);
-            } else if shed.config_shed {
+            } else if config_shed {
                 self.last_msg_id = state.channel_tip_at(tip);
             } else if lineage_changed || !orphaned.is_empty() {
                 self.last_msg_id = state.publish_parent(tip);
@@ -670,6 +676,16 @@ where
         };
 
         (channel_update, deposits, finalized_items)
+    }
+
+    /// Why the shed pass removed `hash`, when a rule other than the lineage
+    /// did.
+    fn log_shed_reason(expired: &HashSet<TxHash>, unlandable: &HashSet<TxHash>, hash: TxHash) {
+        if expired.contains(&hash) {
+            warn!(target: TARGET, "Pending tx {} expired unmined; orphaned", hex::encode(hash.0));
+        } else if unlandable.contains(&hash) {
+            warn!(target: TARGET, "Pending tx {} breaks the era's limits; orphaned", hex::encode(hash.0));
+        }
     }
 
     fn log_channel_update(update: &ChannelUpdateInfo) {
