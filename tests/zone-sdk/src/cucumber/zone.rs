@@ -399,8 +399,27 @@ impl ZoneState {
         !self.published_order.is_empty()
     }
 
-    pub fn remember_checkpoint(&mut self, alias: String, checkpoint: SequencerCheckpoint) {
-        self.saved_checkpoints.insert(alias, checkpoint);
+    /// A saved checkpoint is kept as a restore from its bytes, the form a
+    /// stored one takes.
+    pub fn remember_checkpoint(
+        &mut self,
+        alias: String,
+        checkpoint: &SequencerCheckpoint,
+    ) -> Result<(), StepError> {
+        let bytes = checkpoint
+            .to_bytes()
+            .map_err(|error| StepError::LogicalError {
+                message: format!("Zone checkpoint '{alias}' did not encode: {error}"),
+            })?;
+        let restored =
+            SequencerCheckpoint::from_bytes(&bytes).map_err(|error| StepError::LogicalError {
+                message: format!(
+                    "Zone checkpoint '{alias}' did not decode from its bytes: {error}"
+                ),
+            })?;
+        self.saved_checkpoints.insert(alias, restored);
+
+        Ok(())
     }
 
     pub fn remember_prepared_config(&mut self, alias: String, prepared: PreparedChannelConfig) {

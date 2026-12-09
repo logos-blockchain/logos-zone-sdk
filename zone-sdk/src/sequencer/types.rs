@@ -26,7 +26,10 @@ use lb_key_management_system_service::keys::{
     Ed25519Key, Ed25519PublicKey, Ed25519Signature, UnverifiedEd25519PublicKey, ZkPublicKey,
 };
 
-use super::tx_builder::sign_inspected;
+use super::{
+    checkpoint::{self, CheckpointError},
+    tx_builder::sign_inspected,
+};
 
 const DEFAULT_RESUBMIT_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -41,8 +44,10 @@ const DEFAULT_MAX_PENDING_PUBLISH_DEPTH: usize = 100;
 const DEFAULT_STALE_REFUND_SLOTS: u64 = 30;
 const DEFAULT_BACKFILL_BATCH_SLOTS: u64 = 100;
 
-/// Checkpoint for stop/resume functionality.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Checkpoint for stop/resume functionality. Stored as the bytes of
+/// [`Self::to_bytes`], which [`Self::from_bytes`] reads in every version
+/// ever written by it.
+#[derive(Debug, Clone)]
 pub struct SequencerCheckpoint {
     /// Last message ID for chain continuity.
     pub last_msg_id: MsgId,
@@ -52,22 +57,27 @@ pub struct SequencerCheckpoint {
     pub lib: HeaderId,
     /// Last known LIB slot (for backfill range queries).
     pub lib_slot: Slot,
-    /// Finalized channel notes as of `lib`. Defaults to empty when restoring
-    /// a checkpoint written before channel-note tracking existed — such
-    /// restores miss notes finalized before the checkpoint; a cold start
-    /// rebuilds the full set.
-    #[serde(default)]
+    /// Finalized channel notes as of `lib`.
     pub channel_notes: Vec<ChannelNote>,
     /// The finalized config-lineage tip as of `lib`. Restored so
     /// `config_tip_at` keeps resolving the right config parent after a warm
-    /// restart, once the config's block has been pruned below LIB. Defaults
-    /// to [`MsgId::root`] for checkpoints written before this field existed
-    /// (matching the old reset-to-root behavior).
-    #[serde(default = "MsgId::root")]
+    /// restart, once the config's block has been pruned below LIB.
     pub finalized_config: MsgId,
     /// Funding record of each pending tx this sequencer submitted.
-    #[serde(default)]
     pub funding: Vec<PendingFunding>,
+}
+
+impl SequencerCheckpoint {
+    /// Encode for storage: a versioned byte string [`Self::from_bytes`] reads.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CheckpointError> {
+        checkpoint::to_bytes(self)
+    }
+
+    /// Decode bytes written by [`Self::to_bytes`] of this or any earlier SDK.
+    /// The checkpoints stored before the SDK versioned them are refused.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CheckpointError> {
+        checkpoint::from_bytes(bytes)
+    }
 }
 
 /// How a pending tx was funded: when, and with which channel ops, so a stale

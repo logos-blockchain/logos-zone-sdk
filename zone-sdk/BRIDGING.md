@@ -80,7 +80,7 @@ let mut sequencer =
     ZoneSequencer::init_with_config(channel_id, signing_key, node, config, None);
 ```
 
-`publish` returns synchronously after enqueueing the tx into the sequencer's pending set; the post hits the node the next time the drive loop polls `next_event`. The returned `PublishReceipt` carries everything you need to persist this publish into your outbox alongside the resulting checkpoint.
+`publish` returns synchronously after enqueueing the tx into the sequencer's pending set; the post hits the node the next time the drive loop polls `next_event`. The returned `PublishReceipt` carries everything you need to persist this publish into your outbox alongside the resulting checkpoint. Store the checkpoint as the bytes of `SequencerCheckpoint::to_bytes` and restore it with `SequencerCheckpoint::from_bytes`, which reads the bytes of every SDK version so far.
 
 ### The bridging-related fields in channel state
 

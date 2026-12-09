@@ -221,10 +221,10 @@ async fn record_submitted_config(
 
     world
         .zone
-        .set_latest_checkpoint_for(sequencer_alias, checkpoint.clone());
+        .remember_checkpoint(format!("{transaction_alias}_CHECKPOINT"), &checkpoint)?;
     world
         .zone
-        .remember_checkpoint(format!("{transaction_alias}_CHECKPOINT"), checkpoint);
+        .set_latest_checkpoint_for(sequencer_alias, checkpoint);
     world
         .node
         .remember_submitted_transaction(transaction_alias, tx_hash);
@@ -250,7 +250,9 @@ pub(in super::super) fn save_zone_checkpoint(
     let sequencer_alias = sequencer_alias.as_ref();
     let checkpoint = log_step_error(step, world.zone.current_checkpoint_for(sequencer_alias))?;
 
-    world.zone.remember_checkpoint(checkpoint_alias, checkpoint);
+    world
+        .zone
+        .remember_checkpoint(checkpoint_alias, &checkpoint)?;
 
     Ok(())
 }

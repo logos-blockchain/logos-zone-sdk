@@ -23,9 +23,10 @@ pub enum Error {
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
 
-    /// The participant-local `ZoneSDK` checkpoint could not be encoded.
-    #[error("encoding error: {0}")]
-    Encoding(#[from] bincode::Error),
+    /// The participant-local `ZoneSDK` checkpoint could not be encoded or
+    /// decoded.
+    #[error("checkpoint error: {0}")]
+    Checkpoint(#[from] lb_zone_sdk::sequencer::CheckpointError),
 
     /// The zone sequencer reported an error.
     #[error("sequencer error: {0}")]

@@ -14,7 +14,6 @@ version     = { workspace = true }
 workspace = true
 
 [dependencies]
-bincode                          = { workspace = true }
 blake2                           = { workspace = true }
 flate2                           = { features = ["rust_backend"], workspace = true }
 lb-binary-codec                  = { workspace = true }
