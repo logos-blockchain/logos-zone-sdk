@@ -267,6 +267,28 @@ pub fn sign_prepared(
     ))
 }
 
+/// Sign `sign_payload` with `signing_key`, for the ops `tx` it must be the
+/// hash of.
+///
+/// A signer that inspected `tx` cannot be handed a payload for another
+/// transaction. Errors if the payload is not that hash, or if `signing_key` is
+/// not in `accredited_keys`.
+pub fn sign_inspected(
+    signing_key: &Ed25519Key,
+    accredited_keys: &[UnverifiedEd25519PublicKey],
+    tx: &Ops,
+    sign_payload: &[u8],
+) -> Result<IndexedSignature, Error> {
+    if tx.hash().as_signing_bytes().as_ref() != sign_payload {
+        return Err(Error::Network(
+            "sign_payload does not match the hash of tx; refusing to sign a payload the \
+             inspected ops do not account for"
+                .into(),
+        ));
+    }
+    sign_prepared(signing_key, accredited_keys, sign_payload)
+}
+
 /// Find the position of the SDK's public key in the channel's `accredited_keys`
 /// list. Returns an error if our key is not on the accredited list (we can't
 /// sign for this channel).
@@ -564,6 +586,30 @@ mod tests {
     fn sign_prepared_empty_accredited_is_rejected() {
         let key = Ed25519Key::from_bytes(&[1; 32]);
         assert!(sign_prepared(&key, &[], b"payload").is_err());
+    }
+
+    #[test]
+    fn sign_inspected_signs_the_hash_of_the_ops() {
+        let key = Ed25519Key::from_bytes(&[1; 32]);
+        let accredited = vec![key.public_key().into_unverified()];
+        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(Vec::new()));
+        let tx_hash = tx.hash();
+        let payload = tx_hash.as_signing_bytes();
+
+        let signed = sign_inspected(&key, &accredited, &tx, payload.as_ref()).unwrap();
+        assert_eq!(signed.channel_key_index, 0);
+        accredited[0]
+            .verify(payload.as_ref(), &signed.signature)
+            .expect("signature verifies over the hash of the inspected ops");
+    }
+
+    #[test]
+    fn sign_inspected_refuses_a_payload_that_is_not_the_hash_of_the_ops() {
+        let key = Ed25519Key::from_bytes(&[1; 32]);
+        let accredited = vec![key.public_key().into_unverified()];
+        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(Vec::new()));
+
+        assert!(sign_inspected(&key, &accredited, &tx, b"another tx hash").is_err());
     }
 
     /// Three accredited keys and a 2-of-3 signature set over `PAYLOAD`.

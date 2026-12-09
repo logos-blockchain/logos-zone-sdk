@@ -6,14 +6,14 @@ use lb_core::mantle::{
 use super::{
     CONCURRENT_DUPLICATE_SETTLE_SECS, DEFAULT_ZONE_SEQUENCER, Duration, HashMap, HashSet,
     Inscription, Step, StepError, StepResult, ZoneWorld, assert_sorted_outcome,
-    collect_indexed_messages, collect_indexed_messages_exactly_once, ensure_zone_message_included,
+    collect_indexed_messages, collect_indexed_messages_exactly_once, ensure_zone_messages_included,
     ensure_zone_transactions_included, log_step_error, make_inscription, parse_balance_payload,
     pin_payload, replay_finalized_history, scan_indexer_for_payloads, single_column_table,
     wait_for_channel_transfer_input_count, wait_for_channel_wallet_counts,
     wait_for_channel_wallet_note, wait_for_deposit, wait_for_exact_indexed_payload_count,
     wait_for_finalized_deposit_via_sequencer, wait_for_finalized_withdraw_via_sequencer,
-    wait_for_indexer_unordered, wait_for_transactions_finalized, wait_for_withdraw,
-    wait_until_sorted_conflict_settles, withdraw_payload, zone_step_error,
+    wait_for_indexer_unordered, wait_for_messages_finalized, wait_for_transactions_finalized,
+    wait_for_withdraw, wait_until_sorted_conflict_settles, withdraw_payload, zone_step_error,
 };
 
 #[cucumber::then("the channel view contract holds for all zone sequencers")]
@@ -45,7 +45,7 @@ async fn step_all_zone_messages_are_safe(
     step: &Step,
     timeout_seconds: u64,
 ) -> StepResult {
-    let inscription_ids = log_step_error(step, world.zone.ordered_inscription_ids())?;
+    let messages = log_step_error(step, world.zone.ordered_message_ids())?;
 
     if !world.zone.has_published_messages() {
         return Err(StepError::LogicalError {
@@ -55,13 +55,9 @@ async fn step_all_zone_messages_are_safe(
 
     let node = log_step_error(step, world.zone_node_http_client())?;
 
-    ensure_zone_transactions_included(
-        &node,
-        &inscription_ids,
-        Duration::from_secs(timeout_seconds),
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))
+    ensure_zone_messages_included(&node, &messages, Duration::from_secs(timeout_seconds))
+        .await
+        .map_err(|error| zone_step_error(step, &error))
 }
 
 #[cucumber::then(expr = "all zone messages are finalized in {int} seconds")]
@@ -74,7 +70,7 @@ async fn step_all_zone_messages_are_finalized(
     step: &Step,
     timeout_seconds: u64,
 ) -> StepResult {
-    let inscription_ids = log_step_error(step, world.zone.ordered_inscription_ids())?;
+    let messages = log_step_error(step, world.zone.ordered_message_ids())?;
 
     if !world.zone.has_published_messages() {
         return Err(StepError::LogicalError {
@@ -84,13 +80,9 @@ async fn step_all_zone_messages_are_finalized(
 
     let node_url = log_step_error(step, world.zone_node_url())?;
 
-    wait_for_transactions_finalized(
-        node_url,
-        &inscription_ids,
-        Duration::from_secs(timeout_seconds),
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))
+    wait_for_messages_finalized(node_url, &messages, Duration::from_secs(timeout_seconds))
+        .await
+        .map_err(|error| zone_step_error(step, &error))
 }
 
 #[cucumber::then("the zone indexer returns messages in this order:")]
@@ -226,10 +218,9 @@ async fn step_zone_message_is_included_on_node(
     let channel_id = world.zone.sequencer_channel_id(&sequencer_alias)?;
     let node = world.node.resolve_node_http_client(&node_name)?;
 
-    ensure_zone_message_included(
+    ensure_zone_messages_included(
         &node,
-        channel_id,
-        msg_id,
+        &[(channel_id, msg_id)],
         Duration::from_secs(timeout_seconds),
     )
     .await
@@ -490,11 +481,9 @@ async fn step_zone_message_finalized_under_a_rebuilt_tx(
     message_alias: String,
 ) -> StepResult {
     let message = log_step_error(step, world.zone.published_message(&message_alias))?;
-    let submitted = message
-        .inscription_id
-        .ok_or_else(|| StepError::LogicalError {
-            message: format!("Zone message '{message_alias}' has no submitted tx hash"),
-        })?;
+    let submitted = message.tx_hash.ok_or_else(|| StepError::LogicalError {
+        message: format!("Zone message '{message_alias}' has no submitted tx hash"),
+    })?;
     let payload = message.payload.clone();
     let reader = log_step_error(step, world.zone.indexer())?;
     let history = replay_finalized_history(reader)
@@ -545,11 +534,9 @@ async fn step_double_handed_messages_are_refunded(
     let mut messages = Vec::new();
     for alias in aliases {
         let message = log_step_error(step, world.zone.published_message(&alias))?;
-        let submitted = message
-            .inscription_id
-            .ok_or_else(|| StepError::LogicalError {
-                message: format!("Zone message '{alias}' has no submitted tx hash"),
-            })?;
+        let submitted = message.tx_hash.ok_or_else(|| StepError::LogicalError {
+            message: format!("Zone message '{alias}' has no submitted tx hash"),
+        })?;
         let fee_notes: HashSet<NoteId> = checkpoint
             .pending_txs
             .iter()

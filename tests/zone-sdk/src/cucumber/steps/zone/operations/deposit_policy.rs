@@ -4,11 +4,10 @@ use lb_key_management_system_service::keys::Ed25519Key;
 use tokio::sync::broadcast;
 
 use super::{
-    ChannelUpdate, ChannelUpdateTx, Event, FinalizedTx, Hash, HashMap, HashSet, IndexedSignatures,
-    Inscription, InscriptionId, Inscriptions as _, Note, NoteId, Outputs, PolicyRuntime,
-    PreparedAtomicBundle, WithdrawArg, WithdrawInputs, ZkPublicKey, ZoneNodeHttpClient,
-    ZoneSequencer, contributed, finalized_inscriptions, make_inscription, runner,
-    to_policy_runtime, warn,
+    ChannelUpdate, Event, FinalizedTx, Hash, HashMap, HashSet, IndexedSignatures, Inscription,
+    Inscriptions as _, MsgId, Note, NoteId, Outputs, PolicyRuntime, PreparedAtomicBundle, TxHash,
+    WithdrawArg, WithdrawInputs, ZkPublicKey, ZoneNodeHttpClient, ZoneSequencer, contributed,
+    finalized_inscriptions, make_inscription, runner, to_policy_runtime, warn,
 };
 
 /// Reactively drive the full deposit lifecycle (pin, then withdraw the
@@ -56,7 +55,7 @@ async fn publish_deposit_inscription<Node>(
     sequencer: &mut ZoneSequencer<Node>,
     inscription: Inscription,
     notes: Vec<NoteId>,
-) -> Option<InscriptionId>
+) -> Option<TxHash>
 where
     Node: lb_zone_sdk::adapter::Node + Clone + Send + Sync + 'static,
 {
@@ -65,7 +64,7 @@ where
         .publish_pin_deposit(inscription, notes)
         .await
     {
-        Ok((result, _)) => Some(result.inscription_id()),
+        Ok((result, _)) => Some(result.tx_hash()),
         Err(error) => {
             warn!(%error, "deposit-pin inscription failed");
             None
@@ -73,12 +72,14 @@ where
     }
 }
 
+/// The withdraw's message id: what the view and the finalized stream carry
+/// through a stale-refund rebuild.
 async fn publish_deposit_withdraw<Node>(
     sequencer: &mut ZoneSequencer<Node>,
     inscription: Inscription,
     withdraw_outputs: &[u64],
     recipient: ZkPublicKey,
-) -> Option<InscriptionId>
+) -> Option<MsgId>
 where
     Node: lb_zone_sdk::adapter::Node + Clone + Send + Sync + 'static,
 {
@@ -96,7 +97,7 @@ where
         )
         .await
     {
-        Ok((result, _)) => Some(result.inscription_id()),
+        Ok((result, _)) => Some(result.tx.inscription().this_msg),
         Err(error) => {
             warn!(%error, "deposit-withdraw failed");
             None
@@ -566,7 +567,7 @@ pub fn start_deposit_withdraw_policy(
 
 struct DepositWithdrawState {
     notes: Vec<NoteId>,
-    withdraw_tx: Option<InscriptionId>,
+    withdraw_msg: Option<MsgId>,
 }
 
 /// Reactively withdraw the deposit of `target_amount` (no pin step),
@@ -589,12 +590,13 @@ fn retain_live_withdraws(
     let Some(chain) = channel_update.canonical_chain() else {
         return;
     };
-    let live: HashSet<InscriptionId> = chain
-        .map(ChannelUpdateTx::tx_hash)
-        .chain(finalized.iter().map(|tx| tx.tx_hash))
+    let live: HashSet<MsgId> = chain
+        .inscriptions()
+        .chain(finalized_inscriptions(finalized))
+        .map(|info| info.this_msg)
         .collect();
     for state in deposits.values_mut() {
-        state.withdraw_tx = state.withdraw_tx.filter(|hash| live.contains(hash));
+        state.withdraw_msg = state.withdraw_msg.filter(|msg_id| live.contains(msg_id));
     }
 }
 
@@ -626,7 +628,7 @@ where
                     .entry(deposit.op_id)
                     .or_insert_with(|| DepositWithdrawState {
                         notes: deposit.notes.iter().map(|note| note.note_id).collect(),
-                        withdraw_tx: None,
+                        withdraw_msg: None,
                     });
             }
         }
@@ -644,9 +646,9 @@ where
         for (op_id, state) in deposits.iter_mut() {
             let deposit_on_branch =
                 !state.notes.is_empty() && state.notes.iter().all(|id| wallet.contains(id));
-            if state.withdraw_tx.is_none() && deposit_on_branch {
+            if state.withdraw_msg.is_none() && deposit_on_branch {
                 let inscription = make_inscription(&format!("withdraw deposit {op_id:?}"));
-                state.withdraw_tx =
+                state.withdraw_msg =
                     publish_deposit_withdraw(sequencer, inscription, withdraw_outputs, *recipient)
                         .await;
             }

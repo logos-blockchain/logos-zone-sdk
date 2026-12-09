@@ -176,7 +176,7 @@ pub async fn atomic_deposit_and_inscription(chain: Chain) {
         .submit_signed_tx(signed, msg_id)
         .expect("submitted");
     world.harness.settle().await;
-    let hash = result.inscription_id();
+    let hash = result.tx_hash();
     world.include(hash).await;
     world.finalize_tx(hash).await;
 
@@ -237,7 +237,7 @@ pub async fn finalized_withdraw(chain: Chain) {
         panic!("expected an atomic withdraw, got {:?}", result.tx);
     };
     let withdraw_op = info.withdraws[0].op.clone();
-    let withdraw_hash = result.inscription_id();
+    let withdraw_hash = result.tx_hash();
     world.include(withdraw_hash).await;
     world.finalize_tx(withdraw_hash).await;
 
@@ -324,7 +324,7 @@ pub async fn observed_deposit_pinned_and_withdrawn(chain: Chain) {
         )
         .await
         .expect("withdraw accepted");
-    world.include(withdraw.inscription_id()).await;
+    world.include(withdraw.tx_hash()).await;
     world.settle_chain(200).await;
 
     let (finalized, _) = wallet_values(&world.wallet(b));
@@ -401,7 +401,7 @@ pub async fn withdraw_under_dust_flood(chain: Chain) {
         )
         .await
         .expect("withdraw accepted");
-    world.include(withdraw.inscription_id()).await;
+    world.include(withdraw.tx_hash()).await;
     world.settle_chain(200).await;
 
     let indexed = world.indexer_finalized().await;
@@ -428,7 +428,7 @@ pub async fn refund_after_node_restart(chain: Chain) {
         .publish(a, "message 1")
         .await
         .expect("publish")
-        .inscription_id();
+        .tx_hash();
     world.include(first).await;
     let mined_in = world.node().block_of_tx(&first).expect("included");
     let fork_parent = world.node().block(mined_in).expect("block").parent;
@@ -511,7 +511,7 @@ pub async fn losing_withdraw_race_is_dropped(chain: Chain) {
             )
             .await
             .expect("withdraw accepted");
-        hashes.push(result.inscription_id());
+        hashes.push(result.tx_hash());
         world.harness.settle().await;
     }
     // Whichever lands spends the note; the other can never be mined.

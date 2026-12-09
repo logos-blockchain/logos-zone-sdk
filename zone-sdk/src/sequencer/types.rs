@@ -26,7 +26,10 @@ use lb_key_management_system_service::keys::{
     Ed25519Key, Ed25519PublicKey, Ed25519Signature, UnverifiedEd25519PublicKey, ZkPublicKey,
 };
 
-use super::tx_builder::sign_prepared;
+use super::{
+    checkpoint::{self, CheckpointError},
+    tx_builder::sign_inspected,
+};
 
 const DEFAULT_RESUBMIT_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -41,11 +44,10 @@ const DEFAULT_MAX_PENDING_PUBLISH_DEPTH: usize = 100;
 const DEFAULT_STALE_REFUND_SLOTS: u64 = 30;
 const DEFAULT_BACKFILL_BATCH_SLOTS: u64 = 100;
 
-/// Inscription identifier.
-pub type InscriptionId = TxHash;
-
-/// Checkpoint for stop/resume functionality.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Checkpoint for stop/resume functionality. Stored as the bytes of
+/// [`Self::to_bytes`], which [`Self::from_bytes`] reads in every version
+/// ever written by it.
+#[derive(Debug, Clone)]
 pub struct SequencerCheckpoint {
     /// Last message ID for chain continuity.
     pub last_msg_id: MsgId,
@@ -55,22 +57,27 @@ pub struct SequencerCheckpoint {
     pub lib: HeaderId,
     /// Last known LIB slot (for backfill range queries).
     pub lib_slot: Slot,
-    /// Finalized channel notes as of `lib`. Defaults to empty when restoring
-    /// a checkpoint written before channel-note tracking existed — such
-    /// restores miss notes finalized before the checkpoint; a cold start
-    /// rebuilds the full set.
-    #[serde(default)]
+    /// Finalized channel notes as of `lib`.
     pub channel_notes: Vec<ChannelNote>,
     /// The finalized config-lineage tip as of `lib`. Restored so
     /// `config_tip_at` keeps resolving the right config parent after a warm
-    /// restart, once the config's block has been pruned below LIB. Defaults
-    /// to [`MsgId::root`] for checkpoints written before this field existed
-    /// (matching the old reset-to-root behavior).
-    #[serde(default = "MsgId::root")]
+    /// restart, once the config's block has been pruned below LIB.
     pub finalized_config: MsgId,
     /// Funding record of each pending tx this sequencer submitted.
-    #[serde(default)]
     pub funding: Vec<PendingFunding>,
+}
+
+impl SequencerCheckpoint {
+    /// Encode for storage: a versioned byte string [`Self::from_bytes`] reads.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CheckpointError> {
+        checkpoint::to_bytes(self)
+    }
+
+    /// Decode bytes written by [`Self::to_bytes`] of this or any earlier SDK.
+    /// The checkpoints stored before the SDK versioned them are refused.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CheckpointError> {
+        checkpoint::from_bytes(bytes)
+    }
 }
 
 /// How a pending tx was funded: when, and with which channel ops, so a stale
@@ -103,9 +110,10 @@ pub struct PublishResult {
 }
 
 impl PublishResult {
-    /// The inscription id (transaction hash) of the submitted tx.
+    /// The hash of the submitted tx. Not a stable identity: a stale re-fund
+    /// rebuilds the tx under a new hash, so match a message by its `this_msg`.
     #[must_use]
-    pub const fn inscription_id(&self) -> InscriptionId {
+    pub const fn tx_hash(&self) -> TxHash {
         self.tx.tx_hash()
     }
 }
@@ -195,16 +203,12 @@ impl PreparedChannelConfig {
     /// a different transaction. Also returns [`Error`] if `signing_key` is not
     /// among the accredited keys.
     pub fn sign_with(&self, signing_key: &Ed25519Key) -> Result<IndexedSignature, Error> {
-        let tx_hash = self.tx.hash();
-        let payload = tx_hash.as_signing_bytes();
-        if payload.as_ref() != self.sign_payload.as_slice() {
-            return Err(Error::Network(
-                "sign_payload does not match the hash of tx; refusing to sign a payload the \
-                 inspected ops do not account for"
-                    .into(),
-            ));
-        }
-        sign_prepared(signing_key, &self.accredited_keys, payload)
+        sign_inspected(
+            signing_key,
+            &self.accredited_keys,
+            &self.tx,
+            &self.sign_payload,
+        )
     }
 }
 
@@ -215,9 +219,13 @@ impl PreparedChannelConfig {
 /// key holder over `sign_payload`, gathers them into
 /// [`IndexedSignatures`](super::IndexedSignatures), and submits via
 /// [`submit_atomic_bundle`]. The bundled inscription is turn-gated, so prepare
-/// and submit from the current-turn sequencer. `tx`, `transfer_proof`,
-/// `inscribe_sig`, and the bundle metadata are opaque — they carry straight
-/// back into submission.
+/// and submit from the current-turn sequencer. The funded transaction is
+/// readable via [`Self::tx`], and what it withdraws or pins via
+/// [`Self::kind`], so every signer can inspect what it authorizes; a key
+/// holder given only the ops signs them with
+/// [`sign_inspected`](super::sign_inspected). The fee-transfer proof, the
+/// inscription signature and the bundle metadata carry straight back into
+/// submission.
 ///
 /// [`publish_atomic_withdraw`]: super::SequencerHandle::publish_atomic_withdraw
 /// [`publish_pin_deposit`]: super::SequencerHandle::publish_pin_deposit
@@ -247,25 +255,43 @@ pub struct PreparedAtomicBundle {
 }
 
 impl PreparedAtomicBundle {
+    /// The full transaction the collected signatures will authorize, ops in
+    /// execution order: the inscription, then the channel transfer and any
+    /// withdraws, with the fee transfer the funding added.
+    ///
+    /// A multi-sig signature is over the hash of *these ops*, and the ledger
+    /// accepts that same signature as proof for every channel op in the tx. A
+    /// signer must therefore inspect the whole list, the transfer's outputs
+    /// and the withdraws included, before signing [`Self::sign_payload`].
+    #[must_use]
+    pub const fn tx(&self) -> &Ops {
+        &self.tx
+    }
+
+    /// The fee transfer's proof (spending the preparer's funding wallet), if
+    /// the tx was funded. Not covered by the signed hash, so it does not affect
+    /// what a signature authorizes; exposed so a signer can judge whether the
+    /// tx is landable.
+    #[must_use]
+    pub const fn transfer_proof(&self) -> Option<&OpProof> {
+        self.transfer_proof.as_ref()
+    }
+
     /// Sign this bundle with `signing_key`; see
     /// [`PreparedChannelConfig::sign_with`]. The payload is derived from
     /// [`Self::tx`], never taken on trust.
     pub fn sign_with(&self, signing_key: &Ed25519Key) -> Result<IndexedSignature, Error> {
-        let tx_hash = self.tx.hash();
-        let payload = tx_hash.as_signing_bytes();
-        if payload.as_ref() != self.sign_payload.as_slice() {
-            return Err(Error::Network(
-                "sign_payload does not match the hash of tx; refusing to sign a payload the \
-                 inspected ops do not account for"
-                    .into(),
-            ));
-        }
-        sign_prepared(signing_key, &self.accredited_keys, payload)
+        sign_inspected(
+            signing_key,
+            &self.accredited_keys,
+            &self.tx,
+            &self.sign_payload,
+        )
     }
 }
 
-/// The op-specific tail of a [`PreparedAtomicBundle`], carried back into
-/// submission.
+/// The op-specific tail of a [`PreparedAtomicBundle`], carried from prepare
+/// to submission so the pending tx is tracked by what it does.
 #[derive(Debug, Clone)]
 pub enum PreparedBundleKind {
     AtomicWithdraw {
@@ -914,19 +940,19 @@ mod tests {
     use lb_core::mantle::{
         Op,
         channel::{SlotTimeframe, SlotTimeout},
-        ledger::{BoundedInputs, NoteId},
+        ledger::{BoundedInputs, NoteId, Outputs},
         ops::channel::{
-            ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp,
-            withdraw::ChannelWithdrawOp,
+            ChannelId, MsgId, VerifiedChannelKeys, channel_transfer::ChannelTransferOp,
+            config::ChannelConfigOp, inscribe::Inscription, withdraw::ChannelWithdrawOp,
         },
         traits::Hashable as _,
-        transactions::{Ops, TxList},
+        transactions::{MantleTxBuilder, Ops, TxList},
     };
     use lb_groth16::Fr;
     use lb_key_management_system_service::keys::{Ed25519Key, Ed25519PublicKey};
 
-    use super::{Error, PreparedChannelConfig, sign_prepared};
-    use crate::test_support::FORK_DIGEST;
+    use super::{Error, PreparedAtomicBundle, PreparedBundleKind, PreparedChannelConfig};
+    use crate::{sequencer::tx_builder::sign_prepared, test_support::FORK_DIGEST};
 
     /// The signing payload the SDK derives for `ops`.
     fn payload_of(ops: &Ops) -> Vec<u8> {
@@ -1057,5 +1083,49 @@ mod tests {
             prepared.sign_with(&signer),
             Err(Error::Network(_))
         ));
+    }
+
+    /// A co-signer handed the whole bundle reads the ops and signs only their
+    /// hash.
+    #[test]
+    fn bundle_exposes_its_ops_and_signs_only_their_hash() {
+        let signer = Ed25519Key::from_bytes(&[5; 32]);
+        let accredited_keys = vec![signer.public_key().into_unverified()];
+        let pinned = NoteId::from(Fr::from(1u64));
+        let transfer = Op::ChannelTransfer(ChannelTransferOp {
+            channel_id: ChannelId::from([7; 32]),
+            inputs: BoundedInputs::from(pinned).into(),
+            outputs: Outputs::empty(),
+        });
+        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(vec![transfer.clone()]));
+        let kind = PreparedBundleKind::PinDeposit {
+            consumed_notes: BoundedInputs::from(pinned).into(),
+            outputs: Outputs::empty(),
+        };
+        let bundle = |sign_payload: Vec<u8>| PreparedAtomicBundle {
+            tx: tx.clone(),
+            transfer_proof: None,
+            pre_fund: MantleTxBuilder::new(),
+            inscribe_sig: signer.sign_payload(b"inscription"),
+            parent: MsgId::root(),
+            msg_id: MsgId::root(),
+            inscribe: Inscription::new_unchecked(b"pin".to_vec()),
+            signer: signer.public_key(),
+            kind: kind.clone(),
+            sign_payload,
+            accredited_keys: accredited_keys.clone(),
+            signing_threshold: 1,
+        };
+
+        let honest = bundle(payload_of(&tx));
+        assert_eq!(honest.tx().iter().collect::<Vec<_>>(), vec![&transfer]);
+        assert!(honest.transfer_proof().is_none());
+        honest
+            .sign_with(&signer)
+            .expect("the payload is the hash of the ops");
+
+        // The same ops shown, a payload for some other tx to sign.
+        let forged = bundle(vec![0xab; 32]);
+        assert!(matches!(forged.sign_with(&signer), Err(Error::Network(_))));
     }
 }

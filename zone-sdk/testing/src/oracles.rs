@@ -86,6 +86,9 @@ pub struct Oracles {
     unmined_since: HashMap<TxHash, Slot>,
     /// Own pending txs seen mined on the sequencer's branch in this life.
     mined_before: HashSet<TxHash>,
+    /// Whether a restart has happened since the clock was last followed: the
+    /// SDK does not checkpoint it, so every restored tx counts from then.
+    clock_restarted: bool,
     /// How many of the node's posts by this sequencer have been judged.
     judged_posts: usize,
     /// The stream position at the previous check: the posts judged now were
@@ -379,10 +382,10 @@ impl Oracles {
         self.unposted.retain(|hash, _| waiting.contains(hash));
     }
 
-    /// A restart from `before` restored every own pending inscription the
-    /// chain had not finalized, as the same message under whatever hash a
-    /// re-fund on restore gave it: compare with `after`, the first
-    /// checkpoint of the new life.
+    /// A restart from `before` restored every own pending inscription whose
+    /// message is not on the canonical chain under any hash, as the same
+    /// message under whatever hash a re-fund on restore gave it: compare
+    /// with `after`, the first checkpoint of the new life.
     pub fn check_restored(
         &mut self,
         before: &SequencerCheckpoint,
@@ -408,7 +411,9 @@ impl Oracles {
             let Some(info) = self.own_plain_inscription(tx, channel) else {
                 continue;
             };
-            if node.is_tx_finalized(hash) || restored.contains(&info.this_msg) {
+            if restored.contains(&info.this_msg)
+                || node.message_status(channel, &info.this_msg) == "canonical"
+            {
                 continue;
             }
             self.record(
@@ -432,6 +437,7 @@ impl Oracles {
         self.unrefunded.clear();
         self.unmined_since.clear();
         self.mined_before.clear();
+        self.clock_restarted = true;
     }
 
     /// Every deposit an event reports must sit on the branch of the tip the
@@ -581,7 +587,8 @@ impl Oracles {
     /// Follow the SDK's expiry clock at the block this event processed. An
     /// own pending tx mined on the branch has no unmined stretch. One not
     /// mined counts from its funding, or from this block when it was mined
-    /// before; a newer funding stamp, a re-fund attempt, starts it over.
+    /// before or restored by a restart; a newer funding stamp, a re-fund
+    /// attempt, starts it over.
     fn track_unmined(
         &mut self,
         checkpoint: &SequencerCheckpoint,
@@ -599,7 +606,7 @@ impl Oracles {
                 self.unmined_since.remove(&hash);
                 continue;
             }
-            let start = if self.mined_before.contains(&hash) {
+            let start = if self.clock_restarted || self.mined_before.contains(&hash) {
                 checkpoint.lib_slot
             } else {
                 funded_at
@@ -607,6 +614,7 @@ impl Oracles {
             let since = self.unmined_since.entry(hash).or_insert(start);
             *since = (*since).max(funded_at);
         }
+        self.clock_restarted = false;
     }
 
     /// A pending own inscription is re-funded, under a new hash or stamped

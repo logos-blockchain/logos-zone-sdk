@@ -159,7 +159,7 @@ async fn escalate_config(
         .submit_channel_config(prepared, signatures)
         .expect("config submitted");
     world.harness.settle().await;
-    let hash = result.inscription_id();
+    let hash = result.tx_hash();
     world.include(hash).await;
     world.finalize_tx(hash).await;
 }
@@ -211,7 +211,7 @@ async fn try_submit_bundle(
         .seq(index)
         .handle()
         .submit_atomic_bundle(prepared, signatures)
-        .map(|(result, _)| result.inscription_id());
+        .map(|(result, _)| result.tx_hash());
     world.harness.settle().await;
     result
 }
@@ -263,13 +263,7 @@ async fn round_robin_queue(chain: Chain, depth: usize, payloads: [&str; 3], unli
     );
     let mut hashes = Vec::new();
     for payload in payloads {
-        hashes.push(
-            world
-                .publish(b, payload)
-                .await
-                .expect("queued")
-                .inscription_id(),
-        );
+        hashes.push(world.publish(b, payload).await.expect("queued").tx_hash());
     }
     assert!(
         world

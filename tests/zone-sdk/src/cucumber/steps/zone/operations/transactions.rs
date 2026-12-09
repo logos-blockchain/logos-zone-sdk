@@ -78,7 +78,7 @@ pub async fn submit_zone_deposit(
     node_url: &Url,
     deposit: &DepositOp,
     funding_public_key: ZkPublicKey,
-) -> Result<InscriptionId, ZoneTestError> {
+) -> Result<TxHash, ZoneTestError> {
     let body = ChannelDepositRequestBody {
         tip: None,
         deposit: deposit.clone(),
@@ -119,7 +119,7 @@ pub async fn submit_zone_channel_split(
     funding_pk: ZkPublicKey,
     input_note: Utxo,
     dust_count: usize,
-) -> Result<InscriptionId, ZoneTestError> {
+) -> Result<TxHash, ZoneTestError> {
     let input_value = input_note.note.value;
     if input_value != dust_count as u64 {
         return Err(ZoneTestError::SplitTransfer {

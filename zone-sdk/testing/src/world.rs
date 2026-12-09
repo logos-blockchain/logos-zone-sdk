@@ -498,7 +498,7 @@ impl World {
             }
         };
         self.harness.settle().await;
-        result.inscription_id()
+        result.tx_hash()
     }
 
     /// Submit a config and step until it is finalized. A deep reorg can
@@ -1304,7 +1304,7 @@ impl World {
             .publish(index, payload)
             .await
             .expect("publish accepted");
-        let hash = result.inscription_id();
+        let hash = result.tx_hash();
         self.include(hash).await;
         hash
     }
@@ -1396,7 +1396,7 @@ impl World {
             )
             .await
             .ok()
-            .map(|(result, _)| result.inscription_id());
+            .map(|(result, _)| result.tx_hash());
         self.harness.settle().await;
         result
     }
@@ -1435,7 +1435,7 @@ impl World {
     pub async fn publish_retry(&mut self, index: usize, payload: &str) -> TxHash {
         for _ in 0..20 {
             match self.publish(index, payload).await {
-                Ok(result) => return result.inscription_id(),
+                Ok(result) => return result.tx_hash(),
                 Err(_) => self.harness.advance(RECONNECT_DELAY).await,
             }
         }
@@ -2035,7 +2035,7 @@ impl World {
             .ok()?;
         self.channel_keys = Some(keys);
         self.harness.settle().await;
-        Some(result.inscription_id())
+        Some(result.tx_hash())
     }
 
     pub async fn apply_condition(&mut self, condition: Condition) {

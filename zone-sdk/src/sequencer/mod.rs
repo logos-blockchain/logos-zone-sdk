@@ -67,6 +67,7 @@ mod backfill;
 mod block_fetch;
 mod block_states;
 mod channel_wallet;
+mod checkpoint;
 mod client;
 mod handle;
 mod slot_clock;
@@ -78,6 +79,7 @@ mod zone_sequencer;
 pub(super) const TARGET: &str = lb_log_targets::zone_sdk::SEQUENCER;
 
 pub use block_fetch::channel_inscriptions;
+pub use checkpoint::CheckpointError;
 pub use client::SequencerClient;
 pub use handle::SequencerHandle;
 // Re-exported so consumers can inspect and assemble the signature set for
@@ -94,13 +96,14 @@ pub use lb_core::{
     proofs::channel_multi_sig_proof::{IndexedSignature, IndexedSignatures},
 };
 pub use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519PublicKey};
-// Pure key-only signing primitive for prepared multi-sig artifacts — usable by
-// an offline key holder with no sequencer or chain state.
-pub use tx_builder::sign_prepared;
+// Key-only signing primitives for prepared multi-sig artifacts — usable by an
+// offline key holder with no sequencer or chain state. `sign_inspected` signs
+// only the hash of ops the holder has read.
+pub use tx_builder::{sign_inspected, sign_prepared};
 pub use types::{
     AtomicWithdrawInfo, ChannelNote, ChannelTransferInfo, ChannelUpdate, ChannelUpdateTx,
     ChannelWalletView, ConfigInfo, DepositInfo, Error, Event, FinalizedOp, FinalizedTx,
-    FundingConfig, InscriptionId, InscriptionInfo, PendingFunding, PendingTx, PreparedAtomicBundle,
+    FundingConfig, InscriptionInfo, PendingFunding, PendingTx, PreparedAtomicBundle,
     PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
     SequencerConfig, TurnNotification, WithdrawArg, WithdrawInfo, WithdrawInputs,
 };

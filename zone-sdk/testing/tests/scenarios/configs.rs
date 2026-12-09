@@ -78,22 +78,14 @@ pub async fn timeout_rotates_silent_turn(chain: Chain) {
     let b = world.start("SEQ_B", passive()).await;
 
     let a1 = world.publish_included(a, "a1").await;
-    let b1 = world
-        .publish(b, "b1")
-        .await
-        .expect("queued")
-        .inscription_id();
+    let b1 = world.publish(b, "b1").await.expect("queued").tx_hash();
     world.include(b1).await;
     assert!(
         included_slot(&world, &b1) >= included_slot(&world, &a1) + 3,
         "b1 landed before SEQ_A's turn timed out"
     );
 
-    let a2 = world
-        .publish(a, "a2")
-        .await
-        .expect("queued")
-        .inscription_id();
+    let a2 = world.publish(a, "a2").await.expect("queued").tx_hash();
     world.include(a2).await;
     assert!(
         included_slot(&world, &a2) >= included_slot(&world, &b1) + 3,
@@ -119,11 +111,7 @@ pub async fn timeout_overrides_timeframe(chain: Chain) {
     let c = world.start("SEQ_C", passive()).await;
 
     let a1 = world.publish_included(a, "a1").await;
-    let c1 = world
-        .publish(c, "c1")
-        .await
-        .expect("queued")
-        .inscription_id();
+    let c1 = world.publish(c, "c1").await.expect("queued").tx_hash();
     world.include_within(c1, 60).await;
     // SEQ_B never posts, so after the timeout the turn goes B then C on the
     // timeout grid from a1's slot.

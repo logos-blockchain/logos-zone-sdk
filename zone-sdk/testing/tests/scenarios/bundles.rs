@@ -576,7 +576,7 @@ async fn a_second_bundle_leaves_the_first_ones_notes_alone() {
         .await
         .expect("pin accepted");
     world.harness.settle().await;
-    assert!(!world.node().is_included(&pinned.inscription_id()));
+    assert!(!world.node().is_included(&pinned.tx_hash()));
 
     let withdraw = world
         .withdraw(a, 1, true, "withdraw beside the pin")
@@ -705,7 +705,7 @@ async fn pending_pin_bundle_survives_a_restart_as_a_bundle() {
         .publish_pin_deposit(pin_payload(&op_id), ids)
         .await
         .expect("pin accepted");
-    let pin_hash = pinned.inscription_id();
+    let pin_hash = pinned.tx_hash();
     world.harness.settle().await;
     let checkpoint = world.checkpoint(a);
     assert!(

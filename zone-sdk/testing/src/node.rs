@@ -6,7 +6,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     num::NonZero,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -29,6 +29,7 @@ use lb_core::{
         channel::ChannelState,
         ledger::verification_mode::StandardMode,
         ops::{
+            OpRef,
             channel::{ChannelId, MsgId},
             op_proof::samples::SampleProof as _,
         },
@@ -55,6 +56,8 @@ use crate::ledger::{Rejection, SimLedger};
 /// A slot long enough that wall-clock time never moves the SDK's slot clock
 /// during a test: the current slot is always the last tip slot it saw.
 pub const SLOT_DURATION_MS: u64 = 60 * 60 * 1000;
+/// Slots in an epoch; era `n` starts at epoch `n`.
+pub const SLOTS_PER_EPOCH: u64 = 1_000_000;
 
 /// A mined block and the ledger after it.
 #[derive(Debug, Clone)]
@@ -217,6 +220,8 @@ struct ChainState {
     /// Block and block-events fetches left to fail.
     fetch_failures: usize,
     genesis_time: time::UtcDateTime,
+    /// The op data limit of each era, era `n` from epoch `n`.
+    op_data_limits: Vec<u32>,
     funding: Option<FundingWallet>,
     gas_prices: GasPrices,
     reorgs: usize,
@@ -308,6 +313,7 @@ impl SimNode {
             lib_frozen: false,
             fetch_failures: 0,
             genesis_time: time::OffsetDateTime::now_utc().to_utc(),
+            op_data_limits: vec![u32::MAX],
             funding: None,
             gas_prices: GasPrices::default(),
             reorgs: 0,
@@ -437,6 +443,19 @@ impl SimNode {
     /// Gas prices for funding and for every block mined from now on.
     pub fn set_gas_prices(&self, prices: GasPrices) {
         self.lock().gas_prices = prices;
+    }
+
+    /// Schedule one more era, with `max_op_data_size` as its op data limit,
+    /// and return its first slot.
+    #[must_use]
+    pub fn add_era(&self, max_op_data_size: u32) -> Slot {
+        let eras = {
+            let mut state = self.lock();
+            state.op_data_limits.push(max_op_data_size);
+            state.op_data_limits.len()
+        };
+        let era = u64::try_from(eras - 1).expect("few eras");
+        Slot::from(era * SLOTS_PER_EPOCH)
     }
 
     #[must_use]
@@ -1097,6 +1116,12 @@ impl ChainState {
         chain
     }
 
+    /// The op data limit of the era `slot` is in.
+    fn op_data_limit(&self, slot: Slot) -> u32 {
+        let era = usize::try_from(slot.into_inner() / SLOTS_PER_EPOCH).expect("few eras");
+        self.op_data_limits[era.min(self.op_data_limits.len() - 1)]
+    }
+
     /// Append `block` on `parent` with its candidates applied in order and
     /// its mints inserted first; invalid candidates are returned and, when
     /// the parent is the tip, evicted from the mempool like the leader does.
@@ -1121,9 +1146,17 @@ impl ChainState {
         let mut txs = Vec::new();
         let mut events = Vec::new();
         let mut rejected = Vec::new();
+        let op_data_limit = self.op_data_limit(slot);
         for tx in candidates {
             let hash = tx.hash();
             if included.contains(&hash) {
+                continue;
+            }
+            if !fits_op_data(&tx, op_data_limit) {
+                rejected.push(Rejection {
+                    tx_hash: hash,
+                    reason: "op data over the era's limit".to_owned(),
+                });
                 continue;
             }
             match ledger.apply_tx(&tx, slot) {
@@ -1417,11 +1450,28 @@ fn fund_from(
 /// The fork digest the simulated chain's transactions carry.
 pub const FORK_DIGEST: ForkDigest = ForkDigest::new([0x11; 32]);
 
+/// Whether the data of each of `tx`'s ops is within `limit`.
+fn fits_op_data(tx: &SignedOps<Unverified, StandardMode>, limit: u32) -> bool {
+    let within = |len: usize| u32::try_from(len).is_ok_and(|len| len <= limit);
+    tx.op_refs_iter().all(|op| match op {
+        OpRef::ChannelInscribe(op) => within(op.inscription.len()),
+        OpRef::ChannelDeposit(op) => within(op.metadata.len()),
+        _ => true,
+    })
+}
+
 #[async_trait]
 impl adapter::Node for SimNode {
+    /// The limits of the era the tip is in: only op data is bounded.
     async fn limits(&self) -> Result<LimitsResponseBody, lb_common_http_client::Error> {
+        let state = self.lock();
+        state.require_up()?;
+        let slot = state.blocks[&state.tip].slot;
         Ok(LimitsResponseBody {
-            max_op_data_size: u32::MAX,
+            slot: slot.into(),
+            max_transactions: u16::MAX,
+            max_transactions_size: u32::MAX,
+            max_op_data_size: state.op_data_limit(slot),
         })
     }
 
@@ -1452,13 +1502,17 @@ impl adapter::Node for SimNode {
             genesis_time: state.genesis_time,
             current_slot: state.blocks[&state.tip].slot.into_inner(),
             current_epoch: 0,
-            era_timings: BTreeMap::from([(
-                0,
-                EraTiming {
-                    slot_duration: core::time::Duration::from_millis(SLOT_DURATION_MS),
-                    slots_per_epoch: NonZero::new(1_000_000).expect("non-zero"),
-                },
-            )]),
+            era_timings: (0..state.op_data_limits.len())
+                .map(|era| {
+                    (
+                        u32::try_from(era).expect("few eras"),
+                        EraTiming {
+                            slot_duration: core::time::Duration::from_millis(SLOT_DURATION_MS),
+                            slots_per_epoch: NonZero::new(SLOTS_PER_EPOCH).expect("non-zero"),
+                        },
+                    )
+                })
+                .collect(),
         })
     }
 

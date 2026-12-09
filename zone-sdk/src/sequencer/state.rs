@@ -33,7 +33,7 @@ fn inscription_signer(
 
 use super::{
     block_fetch::{channel_configs, channel_inscriptions, channel_transfers, is_pure_config},
-    block_states::{BlockChannelTx, BlockStates, ChannelTxKind, NoteOp, SharedTx},
+    block_states::{BlockChannelTx, BlockStates, ChannelTxKind, NoteOp, SafeSet, SharedTx},
     types::{
         AtomicWithdrawInfo, ChannelNote, ChannelUpdateTx, ChannelWalletView, DepositInfo, Error,
         InscriptionInfo, PendingFunding, PendingTx, PinDepositInfo, WithdrawInfo,
@@ -79,10 +79,11 @@ struct PendingOtherTx {
     /// Submission order, for checkpoint serialization.
     seq: u64,
     /// The LIB slot this tx was funded at; `None` for one mirrored from a
-    /// block, which expires on `unmined_since` instead.
+    /// block.
     funded_at: Option<Slot>,
-    /// The LIB slot a mirrored entry was first seen unmined on the branch,
-    /// cleared while it is mined again.
+    /// The LIB slot the entry's current unmined stretch began: its funding, or
+    /// its first unmined sighting on the branch. Cleared while it is mined;
+    /// expiry counts from it.
     unmined_since: Option<Slot>,
 }
 
@@ -159,58 +160,6 @@ impl From<ParentTaken> for Error {
     }
 }
 
-/// A local submission whose parents lead back, through pending entries, to a
-/// message it carries: nothing in the loop can be mined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParentCycle {
-    /// The pending tx chained on a message of the submission.
-    pub through: TxHash,
-}
-
-impl std::fmt::Display for ParentCycle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "pending {} chains on this tx, which chains back on it",
-            hex::encode(self.through.0)
-        )
-    }
-}
-
-/// Why a local submission is not tracked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubmitRefused {
-    ParentTaken(ParentTaken),
-    ParentCycle(ParentCycle),
-}
-
-impl std::fmt::Display for SubmitRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ParentTaken(taken) => taken.fmt(f),
-            Self::ParentCycle(cycle) => cycle.fmt(f),
-        }
-    }
-}
-
-impl From<ParentTaken> for SubmitRefused {
-    fn from(taken: ParentTaken) -> Self {
-        Self::ParentTaken(taken)
-    }
-}
-
-impl From<ParentCycle> for SubmitRefused {
-    fn from(cycle: ParentCycle) -> Self {
-        Self::ParentCycle(cycle)
-    }
-}
-
-impl From<SubmitRefused> for Error {
-    fn from(refused: SubmitRefused) -> Self {
-        Self::ChannelStateChanged(refused.to_string())
-    }
-}
-
 /// The bundle nature of a pending inscription. Lets us surface the right
 /// [`PendingTx`] variant on finalize/adopt and re-prepare on orphan.
 #[derive(Debug, Clone)]
@@ -247,11 +196,11 @@ pub struct PendingInscription {
     /// itself, which are shed when stale instead.
     pub pre_fund: Option<MantleTxBuilder>,
     /// The LIB slot the entry's tx was funded at, refreshed on every re-fund
-    /// attempt; expiry is measured from it. `None` for a mirrored entry,
-    /// which expires on `unmined_since` instead.
+    /// attempt. `None` for a mirrored entry.
     pub funded_at: Option<Slot>,
-    /// The LIB slot a mirrored entry was first seen unmined on the branch,
-    /// cleared while it is mined again.
+    /// The LIB slot the entry's current unmined stretch began: its funding, or
+    /// its first unmined sighting on the branch. Cleared while it is mined;
+    /// expiry counts from it.
     pub unmined_since: Option<Slot>,
 }
 
@@ -477,29 +426,46 @@ impl TxState {
     }
 
     /// Record how a pending tx was funded: when, and with which channel ops
-    /// if the sequencer built it itself and can re-fund it. Expiry counts
-    /// from `funded_at`. No-op for a hash that is not pending.
+    /// if the sequencer built it itself and can re-fund it. A tx is unmined
+    /// when funded, so its unmined stretch starts here. No-op for a hash that
+    /// is not pending.
     pub fn stamp_funding(
         &mut self,
         tx_hash: &TxHash,
         funded_at: Slot,
         pre_fund: Option<MantleTxBuilder>,
     ) {
+        self.record_funding(tx_hash, funded_at, pre_fund, Some(funded_at));
+    }
+
+    /// Record a pending tx's funding, with the LIB slot its unmined stretch
+    /// starts at; `None` leaves that to the next shed pass.
+    fn record_funding(
+        &mut self,
+        tx_hash: &TxHash,
+        funded_at: Slot,
+        pre_fund: Option<MantleTxBuilder>,
+        unmined_since: Option<Slot>,
+    ) {
         if let Some(pending) = self.pending.get_mut(tx_hash) {
             pending.funded_at = Some(funded_at);
+            pending.unmined_since = unmined_since;
             if pre_fund.is_some() {
                 pending.pre_fund = pre_fund;
             }
         } else if let Some(entry) = self.pending_other.get_mut(tx_hash) {
             entry.funded_at = Some(funded_at);
+            entry.unmined_since = unmined_since;
         }
     }
 
-    /// Restore a checkpoint's funding records. An entry without one expires
-    /// like a mirrored entry.
+    /// Restore a checkpoint's funding records. How long an entry was unmined
+    /// before the restart is unknown, so its unmined stretch starts at the
+    /// first shed pass after it, at the LIB of that moment; an entry without
+    /// a record expires like a mirrored entry.
     pub fn restore_fundings(&mut self, records: impl IntoIterator<Item = PendingFunding>) {
         for record in records {
-            self.stamp_funding(&record.tx_hash, record.funded_at, record.pre_fund);
+            self.record_funding(&record.tx_hash, record.funded_at, record.pre_fund, None);
         }
     }
 
@@ -577,14 +543,31 @@ impl TxState {
             .min_by_key(|hash| hash.0)
     }
 
-    fn expired(funded_at: Option<Slot>, lib_slot: Slot, window: u64) -> bool {
+    /// Whether an entry unmined since `unmined_since` has been so for more
+    /// than `window` LIB slots. `None` is a first unmined sighting the next
+    /// shed pass records: it counts from now.
+    fn expired(unmined_since: Option<Slot>, lib_slot: Slot, window: u64) -> bool {
         window > 0
-            && funded_at
-                .is_some_and(|at| u64::from(lib_slot).saturating_sub(u64::from(at)) > window)
+            && unmined_since
+                .is_some_and(|since| u64::from(lib_slot).saturating_sub(u64::from(since)) > window)
     }
 
-    /// Own pending inscriptions not mined on `tip`'s branch and funded more
-    /// than `window` LIB slots ago that carry their pre-funding ops: what a
+    /// Record which entries are unmined on the branch with safe set `safe`:
+    /// a first unmined sighting starts an entry's clock at `lib_slot`, and
+    /// being mined again clears it.
+    fn track_unmined(&mut self, safe: &SafeSet, lib_slot: Slot) {
+        for (hash, pending) in &mut self.pending {
+            pending.unmined_since =
+                (!safe.contains(hash)).then(|| pending.unmined_since.unwrap_or(lib_slot));
+        }
+        for (hash, entry) in &mut self.pending_other {
+            entry.unmined_since =
+                (!safe.contains(hash)).then(|| entry.unmined_since.unwrap_or(lib_slot));
+        }
+    }
+
+    /// Own pending inscriptions not mined on `tip`'s branch, unmined for more
+    /// than `window` LIB slots, that carry their pre-funding ops: what a
     /// stale-refund rebuilds. A bundle whose transfer inputs are gone from
     /// the branch is not among them: re-funding changes nothing about its
     /// inputs, so it expires instead (see [`Self::shed_expired`]).
@@ -628,7 +611,7 @@ impl TxState {
                 !safe.contains(hash)
                     && !dead.contains(hash)
                     && (p.posted || next_first_posts.contains(hash))
-                    && Self::expired(p.funded_at, lib_slot, window)
+                    && Self::expired(p.unmined_since, lib_slot, window)
             })
             .filter_map(|(hash, p)| {
                 p.pre_fund.clone().map(|pre_fund| RefundCandidate {
@@ -642,14 +625,15 @@ impl TxState {
         candidates
     }
 
-    /// What is not mined on `tip`'s branch, has been pending for more than
+    /// What is not mined on `tip`'s branch, has been unmined for more than
     /// `window` LIB slots, and cannot be rebuilt here: own inscriptions
     /// without pre-funding ops, own bundles whose transfer inputs are gone
     /// from the branch, locally submitted opaque txs and mirrored entries.
     /// Shed with everything chained on them.
     ///
-    /// Expiry counts from the funding slot, or for a mirrored entry from its
-    /// first unmined sighting, reset while it is mined again.
+    /// Expiry counts from the start of the entry's current unmined stretch,
+    /// which this pass records: its funding, or its first unmined sighting
+    /// after being mined.
     fn expired_entries(
         &mut self,
         tip: HeaderId,
@@ -662,37 +646,21 @@ impl TxState {
             return HashSet::new();
         }
         let safe = self.blocks.safe_at(tip);
-        for (hash, pending) in &mut self.pending {
-            if pending.funded_at.is_none() {
-                pending.unmined_since =
-                    (!safe.contains(hash)).then(|| pending.unmined_since.unwrap_or(lib_slot));
-            }
-        }
-        for (hash, entry) in &mut self.pending_other {
-            if entry.funded_at.is_none() {
-                entry.unmined_since =
-                    (!safe.contains(hash)).then(|| entry.unmined_since.unwrap_or(lib_slot));
-            }
-        }
+        self.track_unmined(&safe, lib_slot);
         let dead = self.dead_input_bundles(tip, channel_id);
         self.pending
             .iter()
             .filter(|(hash, p)| {
                 (p.pre_fund.is_none() || dead.contains(hash))
                     && !safe.contains(hash)
-                    && Self::expired(p.funded_at.or(p.unmined_since), lib_slot, window)
+                    && Self::expired(p.unmined_since, lib_slot, window)
             })
             .map(|(hash, _)| *hash)
             .chain(
                 self.pending_other
                     .iter()
                     .filter(|(hash, entry)| {
-                        !safe.contains(hash)
-                            && Self::expired(
-                                entry.funded_at.or(entry.unmined_since),
-                                lib_slot,
-                                window,
-                            )
+                        !safe.contains(hash) && Self::expired(entry.unmined_since, lib_slot, window)
                     })
                     .map(|(hash, _)| *hash),
             )
@@ -783,6 +751,7 @@ impl TxState {
         entry.posted = false;
         entry.pre_fund = Some(pre_fund);
         entry.funded_at = Some(funded_at);
+        entry.unmined_since = Some(funded_at);
         if let PendingBundle::Withdraw { withdraws, .. } = &mut entry.bundle {
             for withdraw in withdraws {
                 withdraw.tx_hash = new_hash;
@@ -863,6 +832,13 @@ impl TxState {
         self.pending_other.get(&tx_hash)?.last_config
     }
 
+    /// Whether a pending tx leaves `config` as its config tip.
+    pub fn pends_config(&self, config: MsgId) -> bool {
+        self.pending_other
+            .values()
+            .any(|entry| entry.last_config == Some(config))
+    }
+
     /// Remove `entries` and everything pending chained on them, on either
     /// lineage, queuing them for the shed pass that reports them: an entry
     /// goes after every parent that goes with it, ties by hash.
@@ -901,24 +877,7 @@ impl TxState {
             .filter(|tx_hash| !waiting.contains_key(tx_hash))
             .copied()
             .collect();
-        loop {
-            if ready.is_empty() {
-                // Entries waiting on each other: break the loop at its lowest
-                // hash, the rest follows in dependency order.
-                let Some(tx_hash) = waiting
-                    .keys()
-                    .filter(|&&tx_hash| self.ancestors(self.parents_of(tx_hash)).contains(&tx_hash))
-                    .min_by_key(|tx_hash| tx_hash.0)
-                    .copied()
-                else {
-                    break;
-                };
-                waiting.remove(&tx_hash);
-                ready.push(tx_hash);
-            }
-            let at = (0..ready.len())
-                .min_by_key(|&at| ready[at].0)
-                .expect("ready is not empty");
+        while let Some(at) = (0..ready.len()).min_by_key(|&at| ready[at].0) {
             let tx_hash = ready.swap_remove(at);
             if let Some(entry) = self.pending_tx_of(&tx_hash) {
                 self.displaced.push(Displaced::Own(Box::new(entry)));
@@ -927,30 +886,13 @@ impl TxState {
                 self.displaced.push(Displaced::Other(signed_tx));
             }
             for child in children.remove(&tx_hash).unwrap_or_default() {
-                // A child forced out of a loop has left `waiting`.
-                if let Some(left) = waiting.get_mut(&child) {
-                    *left -= 1;
-                    if *left == 0 {
-                        waiting.remove(&child);
-                        ready.push(child);
-                    }
+                let left = waiting.get_mut(&child).expect("counted above");
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(child);
                 }
             }
         }
-    }
-
-    /// The pending txs that `parents` lead back through.
-    fn ancestors(&self, parents: impl IntoIterator<Item = MsgId>) -> HashSet<TxHash> {
-        let producers = self.producers();
-        let produced_by = |parent: MsgId| producers.get(&parent).copied();
-        let mut seen: HashSet<TxHash> = HashSet::new();
-        let mut stack: Vec<TxHash> = parents.into_iter().filter_map(produced_by).collect();
-        while let Some(tx_hash) = stack.pop() {
-            if seen.insert(tx_hash) {
-                stack.extend(self.parents_of(tx_hash).filter_map(produced_by));
-            }
-        }
-        seen
     }
 
     /// The reportable form of a pending inscription or bundle.
@@ -1011,7 +953,7 @@ impl TxState {
         &mut self,
         signed_tx: impl Into<SharedTx>,
         channel_id: ChannelId,
-    ) -> Result<Option<MsgId>, SubmitRefused> {
+    ) -> Result<Option<MsgId>, ParentTaken> {
         let signed_tx: SharedTx = signed_tx.into();
         let tx_hash = signed_tx.hash();
         let lineage = opaque_lineage(&signed_tx, channel_id);
@@ -1019,36 +961,15 @@ impl TxState {
             && let Some(by) = self.pending_child(parent)
             && by != tx_hash
         {
-            return Err(ParentTaken { parent, by }.into());
+            return Err(ParentTaken { parent, by });
         }
         if let Some(parent) = lineage.config_parent
             && let Some(by) = self.pending_config_child(parent)
             && by != tx_hash
         {
-            return Err(ParentTaken { parent, by }.into());
-        }
-        if let Some(through) = self.closing_loop_with(&lineage) {
-            return Err(ParentCycle { through }.into());
+            return Err(ParentTaken { parent, by });
         }
         Ok(self.insert_other(signed_tx, channel_id, lineage))
-    }
-
-    /// The pending tx that would close a loop with the submission, if any:
-    /// one chained on a tip it leaves that its own parents lead back to.
-    fn closing_loop_with(&self, lineage: &OpaqueLineage) -> Option<TxHash> {
-        let parents = lineage
-            .first_parent
-            .into_iter()
-            .chain(lineage.config_parent);
-        let ancestors = self.ancestors(parents);
-        let on_msg = lineage.last_msg.and_then(|tip| self.pending_child(tip));
-        let on_config = lineage
-            .last_config
-            .and_then(|tip| self.pending_config_child(tip));
-        on_msg
-            .into_iter()
-            .chain(on_config)
-            .find(|child| ancestors.contains(child))
     }
 
     /// Track an opaque tx observed on the canonical channel, the counterpart
@@ -2178,67 +2099,6 @@ mod tests {
         assert!(!state.is_tracked(&child_hash));
     }
 
-    /// Two pending txs chained on each other, A on B's message and B's config
-    /// on A's config, can only come in mirrored, and neither can land. The
-    /// walk breaks the loop at the lower hash and keeps a child after its
-    /// parent.
-    #[test]
-    fn displace_breaks_a_dependency_cycle() {
-        let channel_id = ChannelId::from([0u8; 32]);
-        let mut state = TxState::new(header_id(0), MsgId::root());
-        let (_, _, a_config) = bundle_tx_on(MsgId::root(), MsgId::root(), 1);
-        let (b, b_msg, _) = bundle_tx_on(MsgId::root(), a_config, 2);
-        let (a, a_msg, config) = bundle_tx_on(b_msg, MsgId::root(), 1);
-        assert_eq!(
-            config, a_config,
-            "a config id is independent of the inscription beside it"
-        );
-        let (a_hash, b_hash) = (a.hash(), b.hash());
-        state.observe_other_tx(b, channel_id);
-        state.observe_other_tx(a, channel_id);
-        let (child, _) = submit_own(&mut state, a_msg, 3);
-
-        state.displace([a_hash]);
-        let shed: Vec<TxHash> = std::mem::take(&mut state.displaced)
-            .iter()
-            .map(Displaced::tx_hash)
-            .collect();
-
-        let first = if a_hash.0 < b_hash.0 { a_hash } else { b_hash };
-        assert_eq!(
-            shed.len(),
-            3,
-            "the pair and the child are all shed: {shed:?}"
-        );
-        assert_eq!(shed[0], first, "the loop is broken at the lower hash");
-        let at = |hash: TxHash| shed.iter().position(|h| *h == hash).expect("shed");
-        assert!(at(child) > at(a_hash), "the child goes after its parent");
-        assert!(
-            !state.is_tracked(&a_hash) && !state.is_tracked(&b_hash) && !state.is_tracked(&child)
-        );
-    }
-
-    /// A submission whose parent leads back, through pending entries, to a
-    /// message it carries is refused: the loop could never be mined.
-    #[test]
-    fn submit_other_refuses_a_tx_closing_a_cycle() {
-        let channel_id = ChannelId::from([0u8; 32]);
-        let mut state = TxState::new(header_id(0), MsgId::root());
-        let (_, _, a_config) = bundle_tx_on(MsgId::root(), MsgId::root(), 1);
-        let (b, b_msg, _) = bundle_tx_on(MsgId::root(), a_config, 2);
-        let b_hash = b.hash();
-        state.submit_other(b, channel_id).unwrap();
-
-        let (a, _, _) = bundle_tx_on(b_msg, MsgId::root(), 1);
-        let a_hash = a.hash();
-        assert_eq!(
-            state.submit_other(a, channel_id),
-            Err(ParentCycle { through: b_hash }.into())
-        );
-        assert!(!state.is_tracked(&a_hash));
-        assert!(state.is_tracked(&b_hash));
-    }
-
     /// One shed pass orders across its rules: an entry shed for age comes
     /// before the entry chained on it that is shed as a stale config.
     #[test]
@@ -2514,8 +2374,7 @@ mod tests {
             Err(ParentTaken {
                 parent: MsgId::root(),
                 by: first_hash
-            }
-            .into())
+            })
         );
         assert_eq!(state.publish_parent(tip), msg_id(10));
     }
@@ -2831,6 +2690,164 @@ mod tests {
         );
     }
 
+    /// An own inscription reorged out after a long time mined is re-funded
+    /// only once it has stayed unmined for the window: being mined cleared
+    /// its clock, and the un-mining restarted it.
+    #[test]
+    fn reorged_own_inscription_is_refunded_only_after_a_window_unmined() {
+        let genesis = header_id(0);
+        let a1 = header_id(1);
+        let b1 = header_id(2);
+        let channel_id = ChannelId::from([0u8; 32]);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (hash, _) = submit_own(&mut state, MsgId::root(), 1);
+        state.stamp_funding(&hash, Slot::from(1), Some(MantleTxBuilder::new()));
+        state.process_block(a1, genesis, genesis, vec![hash], vec![], Vec::new(), vec![]);
+        assert!(shed_expired(&mut state, a1, Slot::from(100), 3).is_empty());
+
+        // Un-mined by a sibling block: the window starts at this sighting,
+        // not at the funding.
+        state.process_block(b1, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        let candidates = |state: &TxState, lib_slot: u64| {
+            state
+                .refund_candidates(b1, Slot::from(lib_slot), 3, usize::MAX, channel_id)
+                .len()
+        };
+        assert_eq!(
+            candidates(&state, 100),
+            0,
+            "before the shed pass records it"
+        );
+        assert!(shed_expired(&mut state, b1, Slot::from(100), 3).is_empty());
+        assert_eq!(candidates(&state, 103), 0, "within the window");
+        assert_eq!(candidates(&state, 104), 1, "unmined past the window");
+    }
+
+    /// A locally submitted opaque tx reorged out after a long time mined is
+    /// shed only once it has stayed unmined for the window.
+    #[test]
+    fn reorged_local_opaque_tx_is_shed_only_after_a_window_unmined() {
+        let genesis = header_id(0);
+        let a1 = header_id(1);
+        let b1 = header_id(2);
+        let channel_id = ChannelId::from([0u8; 32]);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (local, _, _) = bundle_tx(MsgId::root(), 1);
+        let local_hash = local.hash();
+        state.submit_other(local, channel_id).unwrap();
+        state.stamp_funding(&local_hash, Slot::from(1), None);
+        state.process_block(
+            a1,
+            genesis,
+            genesis,
+            vec![local_hash],
+            vec![],
+            Vec::new(),
+            vec![],
+        );
+        assert!(shed_expired(&mut state, a1, Slot::from(100), 3).is_empty());
+
+        state.process_block(b1, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        assert!(
+            shed_expired(&mut state, b1, Slot::from(100), 3).is_empty(),
+            "just un-mined"
+        );
+        assert!(
+            shed_expired(&mut state, b1, Slot::from(103), 3).is_empty(),
+            "within the window"
+        );
+        let shed = shed_expired(&mut state, b1, Slot::from(104), 3);
+        assert_eq!(
+            shed.iter().map(Displaced::tx_hash).collect::<Vec<_>>(),
+            vec![local_hash]
+        );
+    }
+
+    /// Being mined again clears an entry's clock: a later un-mining counts
+    /// from its own sighting.
+    #[test]
+    fn mined_again_restarts_the_unmined_clock() {
+        let genesis = header_id(0);
+        let a1 = header_id(1);
+        let b1 = header_id(2);
+        let c2 = header_id(3);
+        let d2 = header_id(4);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (hash, _) = submit_own(&mut state, MsgId::root(), 1);
+        state.stamp_funding(&hash, Slot::from(1), None);
+        state.process_block(a1, genesis, genesis, vec![hash], vec![], Vec::new(), vec![]);
+        assert!(shed_expired(&mut state, a1, Slot::from(50), 3).is_empty());
+        state.process_block(b1, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        assert!(
+            shed_expired(&mut state, b1, Slot::from(100), 3).is_empty(),
+            "un-mined at 100"
+        );
+
+        // Mined again on b1's branch, then un-mined by a sibling of that block.
+        state.process_block(c2, b1, genesis, vec![hash], vec![], Vec::new(), vec![]);
+        assert!(shed_expired(&mut state, c2, Slot::from(102), 3).is_empty());
+        state.process_block(d2, b1, genesis, vec![], vec![], Vec::new(), vec![]);
+        assert!(
+            shed_expired(&mut state, d2, Slot::from(110), 3).is_empty(),
+            "un-mined again at 110"
+        );
+        assert!(
+            shed_expired(&mut state, d2, Slot::from(113), 3).is_empty(),
+            "within the new window"
+        );
+        let shed = shed_expired(&mut state, d2, Slot::from(114), 3);
+        assert_eq!(
+            shed.iter().map(Displaced::tx_hash).collect::<Vec<_>>(),
+            vec![hash]
+        );
+    }
+
+    /// A restored entry gets a full window from the first shed pass after the
+    /// restart, however far LIB moved while the sequencer was down.
+    #[test]
+    fn restored_entries_count_their_window_from_the_restart() {
+        let genesis = header_id(0);
+        let tip = header_id(1);
+        let channel_id = ChannelId::from([0u8; 32]);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (refundable, msg) = submit_own(&mut state, MsgId::root(), 1);
+        let (shed_only, _) = submit_own(&mut state, msg, 2);
+        // Funded at slot 1; the sequencer comes back with LIB at 100, many
+        // windows later.
+        state.restore_fundings([
+            PendingFunding {
+                tx_hash: refundable,
+                funded_at: Slot::from(1),
+                pre_fund: Some(MantleTxBuilder::new()),
+            },
+            PendingFunding {
+                tx_hash: shed_only,
+                funded_at: Slot::from(1),
+                pre_fund: None,
+            },
+        ]);
+        state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+
+        assert!(shed_expired(&mut state, tip, Slot::from(100), 3).is_empty());
+        assert!(shed_expired(&mut state, tip, Slot::from(103), 3).is_empty());
+        assert!(
+            state
+                .refund_candidates(tip, Slot::from(103), 3, usize::MAX, channel_id)
+                .is_empty()
+        );
+        let shed = shed_expired(&mut state, tip, Slot::from(104), 3);
+        assert_eq!(
+            shed.iter().map(Displaced::tx_hash).collect::<Vec<_>>(),
+            vec![shed_only]
+        );
+        assert_eq!(
+            state
+                .refund_candidates(tip, Slot::from(104), 3, usize::MAX, channel_id)
+                .len(),
+            1
+        );
+    }
+
     /// An unprocessed tip has no safe set, which says nothing about what is
     /// mined: neither re-fund nor shed against it.
     #[test]
@@ -2924,8 +2941,7 @@ mod tests {
             Err(ParentTaken {
                 parent: MsgId::root(),
                 by: first_hash,
-            }
-            .into())
+            })
         );
         assert_eq!(state.pending_config_child(MsgId::root()), Some(first_hash));
 

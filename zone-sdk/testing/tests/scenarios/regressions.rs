@@ -75,7 +75,7 @@ async fn publish_queued_out_of_turn_is_stranded_when_its_parent_is_taken_while_d
         .publish(a, "queued out of turn")
         .await
         .expect("queued")
-        .inscription_id();
+        .tx_hash();
     assert!(
         !world.node().in_mempool(&queued),
         "must be queued, not posted"
@@ -378,7 +378,7 @@ async fn withdraw_on_orphaned_deposit_is_dropped() {
         )
         .await
         .expect("withdraw accepted");
-    let withdraw = result.inscription_id();
+    let withdraw = result.tx_hash();
     world.harness.settle().await;
 
     // Fork over the deposit's block; the fork spends the user's note in a

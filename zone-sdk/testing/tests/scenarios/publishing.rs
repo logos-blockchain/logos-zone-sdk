@@ -20,7 +20,7 @@ pub async fn publish_and_index(chain: Chain) {
         .channel_config(config_keys, 0.into(), 0.into(), 1, 1)
         .await
         .expect("config accepted");
-    let config_hash = config.0.inscription_id();
+    let config_hash = config.0.tx_hash();
     world.harness.settle().await;
 
     world.finalize_all(&hashes).await;
@@ -115,9 +115,7 @@ pub async fn publish_while_node_down(chain: Chain) {
                 Err(_) => world.harness.advance(RECONNECT_DELAY).await,
             }
         }
-        let hash = result
-            .expect("publish accepted after reconnect")
-            .inscription_id();
+        let hash = result.expect("publish accepted after reconnect").tx_hash();
         world.include(hash).await;
         hashes.push(hash);
     }
@@ -228,7 +226,7 @@ pub async fn publish_in_turn(chain: Chain) {
         .publish(a, "decentralized-immediate-publish")
         .await
         .expect("publish")
-        .inscription_id();
+        .tx_hash();
     world.include(hash).await;
     world.finalize_tx(hash).await;
     let payloads = world.indexer_payloads().await;
@@ -668,11 +666,7 @@ async fn mined_entry_is_not_refunded_while_it_waits_for_finality() {
         ..world.default_config()
     };
     let a = world.start_with("SEQ_A", config, passive()).await;
-    let hash = world
-        .publish(a, "mined")
-        .await
-        .expect("queued")
-        .inscription_id();
+    let hash = world.publish(a, "mined").await.expect("queued").tx_hash();
     world.include(hash).await;
     let stamp = fundings_by_payload(&world, a)["mined"];
     assert_eq!(stamp.0, hash);
@@ -733,4 +727,42 @@ async fn publish_while_the_node_is_down_is_refused() {
     world.settle_chain(100).await;
     assert_exactly_once_any_order(&world.indexer_payloads().await, &["before", "after"]);
     world.finish();
+}
+
+/// Eras are node configuration, known from the start. A pending inscription
+/// too long for the next era's op data limit is orphaned on that era's first
+/// block, and the node refuses it too.
+#[tokio::test(start_paused = true)]
+async fn pending_entry_over_the_new_eras_limits_is_orphaned_at_the_boundary() {
+    let mut world = World::new(chains::linear());
+    let first_slot = world.node().add_era(4);
+    let a = world.start("SEQ_A", passive()).await;
+    let hash = world
+        .publish(a, "longer than four bytes")
+        .await
+        .expect("queued")
+        .tx_hash();
+    world.extend(1, Posted::None).await;
+    assert!(orphaned_hashes(&world, a).is_empty());
+
+    let gap = u64::from(first_slot) - u64::from(world.node().tip_slot());
+    world.extend(gap, Posted::None).await;
+    assert_eq!(
+        orphaned_hashes(&world, a),
+        HashSet::from([hash]),
+        "not orphaned at the era boundary:\n{}",
+        world.diagnostics()
+    );
+    assert!(
+        !world
+            .checkpoint(a)
+            .pending_txs
+            .iter()
+            .any(|(pending, _)| *pending == hash),
+        "still pending:\n{}",
+        world.diagnostics()
+    );
+
+    world.extend(1, Posted::All).await;
+    assert!(!world.node().is_included(&hash), "the node mined it");
 }

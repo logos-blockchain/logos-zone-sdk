@@ -1,5 +1,5 @@
 use super::{
-    Duration, Step, StepResult, ZoneWorld, ensure_zone_transactions_included, log_step_error,
+    Duration, Step, StepResult, ZoneWorld, ensure_zone_messages_included, log_step_error,
     single_column_table, wait_for_channel_view, wait_for_turn_to_write, zone_sequencing_state_row,
     zone_step_error,
 };
@@ -150,7 +150,7 @@ async fn step_queued_zone_messages_are_included_after_turn(
     timeout_seconds: u64,
 ) -> StepResult {
     let aliases = single_column_table(step, "alias", "zone message aliases")?;
-    let tx_hashes = log_step_error(step, world.zone.message_tx_hashes_for_aliases(&aliases))?;
+    let messages = log_step_error(step, world.zone.message_ids_for_aliases(&aliases))?;
     let mut view_rx = log_step_error(step, world.zone.sequencer_channel_view_rx(&sequencer_alias))?;
     wait_for_channel_view(&mut view_rx, Duration::from_secs(timeout_seconds), |view| {
         view.our_turn_to_write
@@ -164,9 +164,9 @@ async fn step_queued_zone_messages_are_included_after_turn(
         step,
         world.zone_node_http_client_for_sequencer(&sequencer_alias),
     )?;
-    ensure_zone_transactions_included(
+    ensure_zone_messages_included(
         &node_client,
-        &tx_hashes,
+        &messages,
         Duration::from_secs(timeout_seconds),
     )
     .await
@@ -214,19 +214,19 @@ async fn step_published_zone_message_is_included_while_in_turn(
 ) -> StepResult {
     // The message was remembered when submitted; wait until the node has it
     // on chain (mined, not yet finalized).
-    let tx_hashes = log_step_error(
+    let messages = log_step_error(
         step,
         world
             .zone
-            .message_tx_hashes_for_aliases(std::slice::from_ref(&message_alias)),
+            .message_ids_for_aliases(std::slice::from_ref(&message_alias)),
     )?;
     let node_client = log_step_error(
         step,
         world.zone_node_http_client_for_sequencer(&sequencer_alias),
     )?;
-    ensure_zone_transactions_included(
+    ensure_zone_messages_included(
         &node_client,
-        &tx_hashes,
+        &messages,
         Duration::from_secs(timeout_seconds),
     )
     .await

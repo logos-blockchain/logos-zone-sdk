@@ -19,15 +19,22 @@ use reqwest::Url;
 use tokio::task::JoinHandle;
 
 use super::steps::zone::runner::{
-    Event, IndexedSignature, InscriptionId, PreparedChannelConfig, SequencerCheckpoint,
-    SequencerClient,
+    Event, IndexedSignature, PreparedChannelConfig, SequencerCheckpoint, SequencerClient, TxHash,
 };
 
 pub struct ZonePublishedMessage {
     pub payload: Inscription,
-    pub inscription_id: Option<InscriptionId>,
+    pub tx_hash: Option<TxHash>,
     /// The channel message id, stable across a stale-refund rebuild.
     pub msg_id: Option<MsgId>,
+    pub channel_id: Option<ChannelId>,
+}
+
+impl ZonePublishedMessage {
+    /// Where the message lives on chain, under whatever tx hash carries it.
+    fn on_chain_id(&self) -> Option<(ChannelId, MsgId)> {
+        Some((self.channel_id?, self.msg_id?))
+    }
 }
 
 pub type ZoneDiscardedPayloads = Arc<tokio::sync::Mutex<HashSet<Inscription>>>;
@@ -245,18 +252,20 @@ impl ZoneState {
         &mut self,
         alias: String,
         payload: Inscription,
-        inscription_id: Option<InscriptionId>,
+        tx_hash: Option<TxHash>,
         msg_id: Option<MsgId>,
         sequencer_alias: Option<&str>,
         checkpoint: Option<SequencerCheckpoint>,
     ) {
+        let channel_id = sequencer_alias.and_then(|alias| self.sequencer_channel_id(alias).ok());
         self.published_order.push(alias.clone());
         self.published_messages.insert(
             alias,
             ZonePublishedMessage {
                 payload,
-                inscription_id,
+                tx_hash,
                 msg_id,
+                channel_id,
             },
         );
 
@@ -332,20 +341,9 @@ impl ZoneState {
         Ok(self.account_balances.clone())
     }
 
-    pub fn ordered_inscription_ids(&self) -> Result<Vec<InscriptionId>, StepError> {
-        self.published_order
-            .iter()
-            .map(|alias| {
-                self.published_messages
-                    .get(alias)
-                    .and_then(|message| message.inscription_id)
-                    .ok_or(StepError::LogicalError {
-                        message: format!(
-                            "Zone message alias '{alias}' does not have a tracked inscription id"
-                        ),
-                    })
-            })
-            .collect()
+    /// Every published message's on-chain id, in publish order.
+    pub fn ordered_message_ids(&self) -> Result<Vec<(ChannelId, MsgId)>, StepError> {
+        self.message_ids_for_aliases(&self.published_order)
     }
 
     pub fn message_payloads_for_aliases(
@@ -373,19 +371,19 @@ impl ZoneState {
             })
     }
 
-    pub fn message_tx_hashes_for_aliases(
+    pub fn message_ids_for_aliases(
         &self,
         aliases: &[String],
-    ) -> Result<Vec<InscriptionId>, StepError> {
+    ) -> Result<Vec<(ChannelId, MsgId)>, StepError> {
         aliases
             .iter()
             .map(|alias| {
                 self.published_messages
                     .get(alias)
-                    .and_then(|message| message.inscription_id)
+                    .and_then(ZonePublishedMessage::on_chain_id)
                     .ok_or(StepError::LogicalError {
                         message: format!(
-                            "Zone message alias '{alias}' does not have a tracked tx hash"
+                            "Zone message alias '{alias}' does not have a tracked message id"
                         ),
                     })
             })
@@ -401,8 +399,27 @@ impl ZoneState {
         !self.published_order.is_empty()
     }
 
-    pub fn remember_checkpoint(&mut self, alias: String, checkpoint: SequencerCheckpoint) {
-        self.saved_checkpoints.insert(alias, checkpoint);
+    /// A saved checkpoint is kept as a restore from its bytes, the form a
+    /// stored one takes.
+    pub fn remember_checkpoint(
+        &mut self,
+        alias: String,
+        checkpoint: &SequencerCheckpoint,
+    ) -> Result<(), StepError> {
+        let bytes = checkpoint
+            .to_bytes()
+            .map_err(|error| StepError::LogicalError {
+                message: format!("Zone checkpoint '{alias}' did not encode: {error}"),
+            })?;
+        let restored =
+            SequencerCheckpoint::from_bytes(&bytes).map_err(|error| StepError::LogicalError {
+                message: format!(
+                    "Zone checkpoint '{alias}' did not decode from its bytes: {error}"
+                ),
+            })?;
+        self.saved_checkpoints.insert(alias, restored);
+
+        Ok(())
     }
 
     pub fn remember_prepared_config(&mut self, alias: String, prepared: PreparedChannelConfig) {

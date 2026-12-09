@@ -330,9 +330,10 @@ with its node (connected, told about the tip, agreeing on LIB):
   claimed the turn; an own pending inscription chained on the channel tip is
   posted as its owner sees the turn or on the timer's next tick in turn; a
   posted own inscription left unmined is re-funded neither before it has
-  been unmined for `stale_refund_slots` LIB slots, counted from its funding
-  or from its first unmined sighting after being mined, nor later than the
-  next tick in turn after that;
+  been unmined for `stale_refund_slots` LIB slots, counted from its funding,
+  from its first unmined sighting after being mined or from a restart (the
+  SDK does not checkpoint the clock), nor later than the next tick in turn
+  after that;
 - a restart from a checkpoint restores every own pending message the chain
   had not finalized, or sheds it as orphaned.
 
