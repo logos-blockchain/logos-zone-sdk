@@ -47,6 +47,24 @@ uses the SDK from the same workspace snapshot, so a SQL tag selects the
 matching SDK source. Record the compatible node revision with each release.
 Maintenance branches can carry fixes for older supported node versions.
 
+### SQL compatibility and state reset
+
+Logos SQL writes payload version 3 and uses local database schema version 1.
+Version 2 was used for both single writes and batches. The runtime rejects
+unsupported payloads individually and continues following the channel.
+
+To start fresh with v3, point every participant at the same new channel and give
+each its own fresh state directory. All participants on that channel must support
+v3. The new deployment starts empty. Preserve the old channel and state directories
+and use a compatible v2 release to read the old SQL data.
+
+`LIB.db`, `LIVE.db` and `control.db` each store their schema version in
+`PRAGMA user_version`. Startup rejects existing databases with unsupported
+schemas before initializing tables or cleaning up rebuild files. `control.db`
+records the directory's channel ID locally. Startup rejects a directory that
+belongs to another channel.
+Bump the local schema version when changing these tables incompatibly.
+
 ## Updating the node revision
 
 Every `lb-*` and `logos-blockchain-tests` entry in `[workspace.dependencies]`
