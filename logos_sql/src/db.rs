@@ -12,9 +12,13 @@ use std::{
     time::Duration,
 };
 
-use lb_zone_sdk::{node_types::MsgId, sequencer::SequencerCheckpoint};
+use lb_zone_sdk::{
+    node_types::{ChannelId, MsgId},
+    sequencer::SequencerCheckpoint,
+};
 use rusqlite::{
     Connection, ErrorCode as SqliteErrorCode, OpenFlags, OptionalExtension as _, Row,
+    TransactionBehavior,
     backup::Backup,
     hooks::{AuthAction, AuthContext, Authorization},
     limits::Limit,
@@ -49,6 +53,12 @@ const LIB_DATABASE_FILE: &str = "LIB.db";
 const LIVE_DATABASE_FILE: &str = "LIVE.db";
 const CONTROL_DATABASE_FILE: &str = "control.db";
 const REBUILD_DATABASE_FILE: &str = "LIVE.rebuild.db";
+
+// Local storage has its own version, independent of the channel payload.
+// Version 0 with existing tables is legacy state and requires an explicit
+// reset.
+const DATABASE_SCHEMA_VERSION: i32 = 1;
+
 const BACKUP_PAGES_PER_STEP: i32 = 128;
 const BACKUP_RETRY_DELAY: Duration = Duration::from_millis(10);
 const RESERVED_OBJECT_PREFIX: &str = "__logos_sql_";
@@ -81,6 +91,7 @@ const APPLIED_WRITE_SCHEMA: &str = "
 const CONTROL_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS __logos_sql_state (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        channel_id BLOB NOT NULL CHECK (length(channel_id) = 32),
         checkpoint BLOB,
         rebuild_required INTEGER NOT NULL DEFAULT 0 CHECK (rebuild_required IN (0, 1))
     ) STRICT;
@@ -119,8 +130,14 @@ const CONTROL_SCHEMA: &str = "
 ";
 
 const INITIALIZE_CONTROL_STATE: &str = "
-    INSERT OR IGNORE INTO __logos_sql_state (singleton, checkpoint)
-    VALUES (1, NULL)
+    INSERT INTO __logos_sql_state (singleton, channel_id)
+    VALUES (1, ?1)
+";
+
+const MATCH_CHANNEL: &str = "
+    SELECT channel_id = ?1
+    FROM __logos_sql_state
+    WHERE singleton = 1
 ";
 
 const SELECT_CHECKPOINT: &str = "
@@ -420,28 +437,42 @@ pub struct Databases {
 }
 
 impl Databases {
-    /// Opens or creates local state with a limit on unpublished writes.
-    pub(crate) fn open(directory: &Path, max_pending_writes: NonZeroUsize) -> Result<Self, Error> {
-        fs::create_dir_all(directory)?;
-
+    /// Opens or creates local state for the configured channel.
+    pub(crate) fn open(
+        directory: &Path,
+        channel_id: &ChannelId,
+        max_pending_writes: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let lib_path = directory.join(LIB_DATABASE_FILE);
         let live_path = directory.join(LIVE_DATABASE_FILE);
         let control_path = directory.join(CONTROL_DATABASE_FILE);
         let rebuild_path = directory.join(REBUILD_DATABASE_FILE);
 
+        // Validate existing state before creating files or cleaning up a rebuild.
+        let lib_initialized = open_versioned_database(&lib_path)?.is_some();
+        let live_initialized = open_versioned_database(&live_path)?.is_some();
+
+        match open_versioned_database(&control_path)? {
+            Some(control) => check_channel(&control, channel_id)?,
+            None if lib_initialized || live_initialized => {
+                return Err(Error::InvalidLocalState(
+                    "control database is missing or empty for existing replicated state",
+                ));
+            }
+            None => {}
+        }
+
+        fs::create_dir_all(directory)?;
+        let control = open_control(&control_path, channel_id)?;
+
         remove_rebuild_files(&rebuild_path)?;
 
         let lib = open_writer(&lib_path)?;
         let live = open_writer(&live_path)?;
-        let control = open_connection(&control_path)?;
 
         for connection in [&lib, &live] {
-            connection.execute_batch(PENDING_PUBLISH_SCHEMA)?;
-            connection.execute_batch(APPLIED_WRITE_SCHEMA)?;
+            initialize_schema(connection, &[PENDING_PUBLISH_SCHEMA, APPLIED_WRITE_SCHEMA])?;
         }
-
-        control.execute_batch(CONTROL_SCHEMA)?;
-        control.execute(INITIALIZE_CONTROL_STATE, [])?;
 
         Ok(Self {
             max_pending_writes,
@@ -1116,6 +1147,89 @@ impl FromSql for WriteStatus {
     }
 }
 
+fn open_versioned_database(path: &Path) -> Result<Option<Connection>, Error> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+
+    Ok(check_database_version(&connection, path)?.then_some(connection))
+}
+
+fn check_database_version(connection: &Connection, path: &Path) -> Result<bool, Error> {
+    let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    if version == DATABASE_SCHEMA_VERSION {
+        return Ok(true);
+    }
+
+    // A crash may leave an empty file before its schema transaction commits.
+    // Only such files may be initialized as new state; never stamp old tables
+    // with the current version without a migration.
+    if version == 0
+        && !connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    {
+        return Ok(false);
+    }
+
+    Err(Error::UnsupportedDatabaseVersion {
+        path: path.to_owned(),
+        found: version,
+        supported: DATABASE_SCHEMA_VERSION,
+    })
+}
+
+fn check_channel(control: &Connection, channel_id: &ChannelId) -> Result<(), Error> {
+    let matches = control
+        .query_row(MATCH_CHANNEL, [channel_id.as_ref()], |row| row.get(0))
+        .optional()?;
+
+    match matches {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::StateDirectoryChannelMismatch),
+        None => Err(Error::InvalidLocalState(
+            "state directory has no channel binding",
+        )),
+    }
+}
+
+fn open_control(path: &Path, channel_id: &ChannelId) -> Result<Connection, Error> {
+    let mut control = open_connection(path)?;
+
+    // Serialize initialization so a concurrent opener cannot replace the binding.
+    let transaction = control.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if check_database_version(&transaction, path)? {
+        check_channel(&transaction, channel_id)?;
+    } else {
+        transaction.execute_batch(CONTROL_SCHEMA)?;
+        transaction.execute(INITIALIZE_CONTROL_STATE, [channel_id.as_ref()])?;
+        transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
+    }
+
+    transaction.commit()?;
+    Ok(control)
+}
+
+fn initialize_schema(connection: &Connection, schemas: &[&str]) -> Result<(), Error> {
+    let transaction = connection.unchecked_transaction()?;
+
+    for schema in schemas {
+        transaction.execute_batch(schema)?;
+    }
+
+    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != DATABASE_SCHEMA_VERSION {
+        transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
+    }
+
+    transaction.commit()?;
+    Ok(())
+}
+
 fn open_writer(path: &Path) -> Result<ReplicatedDatabase, Error> {
     let mut connection = open_connection(path)?;
     let functions = FunctionOverrides::install(&connection)?;
@@ -1420,7 +1534,7 @@ fn decode_tx_id(bytes: Vec<u8>) -> Result<TxId, Error> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::path::Path;
+    use std::{fs, path::Path};
 
     use lb_zone_sdk::{
         node_types::{HeaderId, MsgId, Slot},
@@ -1431,7 +1545,7 @@ pub mod tests {
 
     use super::{Databases, PendingPublish};
     use crate::{
-        PublicationConfig,
+        LogosSql, LogosSqlConfig, PublicationConfig,
         error::Error,
         protocol::{
             CapturedFunction, CapturedFunctionCall, CapturedFunctionCalls, ChannelWrite, Statement,
@@ -1442,9 +1556,14 @@ pub mod tests {
 
     /// The most bytes an inscription may take in the tests' era: today's limit.
     pub const MAX_INSCRIPTION_SIZE: u32 = 1_835_008;
+    pub const TEST_CHANNEL_ID: [u8; 32] = [1; 32];
 
     pub fn open_databases(directory: &Path) -> Result<Databases, Error> {
-        Databases::open(directory, PublicationConfig::default().max_pending_writes)
+        Databases::open(
+            directory,
+            &TEST_CHANNEL_ID.into(),
+            PublicationConfig::default().max_pending_writes,
+        )
     }
 
     fn checkpoint(byte: u8, slot: u64) -> SequencerCheckpoint {
@@ -1565,11 +1684,166 @@ pub mod tests {
 
         statement
             .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                let sql = row.get::<_, Option<String>>(3)?.map(|definition| {
+                    definition
+                        .lines()
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, sql))
             })
             .expect("schema query should run")
             .collect::<Result<_, _>>()
             .expect("schema rows should decode")
+    }
+
+    #[test]
+    fn internal_schema_matches_its_versioned_fixtures() {
+        assert_eq!(
+            super::DATABASE_SCHEMA_VERSION,
+            1,
+            "select fixtures for the new schema version"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let db = open_databases(dir.path()).unwrap();
+
+        for (actual, schema) in [
+            (&*db.lib, include_str!("db/fixtures/state-v1.sql")),
+            (&*db.live, include_str!("db/fixtures/state-v1.sql")),
+            (&db.control, include_str!("db/fixtures/control-v1.sql")),
+        ] {
+            let expected = Connection::open_in_memory().unwrap();
+            expected.execute_batch(schema).unwrap();
+
+            assert_eq!(
+                internal_schema(actual),
+                internal_schema(&expected),
+                "bookkeeping schema changed under the same database version"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_databases_record_the_schema_version_and_recover_empty_files() {
+        let dir = TempDir::new().unwrap();
+
+        // A previous initialization may have stopped after creating a file.
+        drop(Connection::open(dir.path().join(super::LIB_DATABASE_FILE)).unwrap());
+        drop(open_databases(dir.path()).unwrap());
+
+        for name in [
+            super::LIB_DATABASE_FILE,
+            super::LIVE_DATABASE_FILE,
+            super::CONTROL_DATABASE_FILE,
+        ] {
+            let connection = Connection::open(dir.path().join(name)).unwrap();
+            let version: i32 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, super::DATABASE_SCHEMA_VERSION);
+        }
+
+        open_databases(dir.path()).expect("versioned state should reopen");
+    }
+
+    #[test]
+    fn legacy_databases_are_rejected_before_creating_or_changing_state_files() {
+        let names = [
+            super::LIB_DATABASE_FILE,
+            super::LIVE_DATABASE_FILE,
+            super::CONTROL_DATABASE_FILE,
+        ];
+
+        for name in names {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join(name);
+            let connection = Connection::open(&path).unwrap();
+
+            if name == super::CONTROL_DATABASE_FILE {
+                connection
+                    .execute_batch(
+                        "CREATE TABLE __logos_sql_state (
+                             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                             checkpoint BLOB
+                         ) STRICT;
+                         INSERT INTO __logos_sql_state VALUES (1, x'01');",
+                    )
+                    .unwrap();
+            } else {
+                connection
+                    .execute_batch(
+                        "CREATE TABLE __logos_sql_pending_publish (
+                             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                             tx_id BLOB NOT NULL,
+                             payload BLOB NOT NULL
+                         ) STRICT;
+                         INSERT INTO __logos_sql_pending_publish
+                         VALUES (1, zeroblob(32), x'01');",
+                    )
+                    .unwrap();
+            }
+            drop(connection);
+
+            let original = fs::read(&path).unwrap();
+            let rebuild_path = dir.path().join(super::REBUILD_DATABASE_FILE);
+            fs::write(&rebuild_path, b"interrupted rebuild").unwrap();
+
+            assert!(matches!(
+                open_databases(dir.path()),
+                Err(Error::UnsupportedDatabaseVersion {
+                    path: rejected_path,
+                    found: 0,
+                    supported: 1,
+                }) if rejected_path == path
+            ));
+
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&rebuild_path).unwrap(), b"interrupted rebuild");
+            for other in names {
+                if other != name {
+                    assert!(!dir.path().join(other).exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_future_schema_in_any_database_leaves_every_state_file_unchanged() {
+        let names = [
+            super::LIB_DATABASE_FILE,
+            super::LIVE_DATABASE_FILE,
+            super::CONTROL_DATABASE_FILE,
+        ];
+
+        for name in names {
+            let dir = TempDir::new().unwrap();
+            drop(open_databases(dir.path()).unwrap());
+
+            let path = dir.path().join(name);
+            let connection = Connection::open(&path).unwrap();
+            connection.pragma_update(None, "user_version", 2).unwrap();
+            drop(connection);
+
+            let originals = names.map(|name| fs::read(dir.path().join(name)).unwrap());
+            let rebuild_path = dir.path().join(super::REBUILD_DATABASE_FILE);
+            fs::write(&rebuild_path, b"interrupted rebuild").unwrap();
+
+            assert!(matches!(
+                open_databases(dir.path()),
+                Err(Error::UnsupportedDatabaseVersion {
+                    path: rejected_path,
+                    found: 2,
+                    supported: 1,
+                }) if rejected_path == path
+            ));
+
+            for (name, original) in names.into_iter().zip(originals) {
+                assert_eq!(fs::read(dir.path().join(name)).unwrap(), original);
+            }
+            assert_eq!(fs::read(&rebuild_path).unwrap(), b"interrupted rebuild");
+        }
     }
 
     #[test]
@@ -1592,11 +1866,62 @@ pub mod tests {
         assert_eq!(actual.lib_slot, expected.lib_slot);
     }
 
+    #[tokio::test]
+    async fn startup_rejects_a_different_channel_before_recovery() {
+        let dir = TempDir::new().unwrap();
+        let expected = checkpoint(7, 42);
+        let db = open_databases(dir.path()).unwrap();
+        db.persist_checkpoint(&expected).unwrap();
+        drop(db);
+
+        let rebuild_path = dir.path().join(super::REBUILD_DATABASE_FILE);
+        fs::write(&rebuild_path, b"interrupted rebuild").unwrap();
+
+        let result = LogosSql::start(LogosSqlConfig {
+            channel_id: [2; 32].into(),
+            node_url: "http://127.0.0.1:1".parse().unwrap(),
+            state_dir: dir.path().to_owned(),
+            writer: None,
+        })
+        .await;
+
+        assert!(matches!(result, Err(Error::StateDirectoryChannelMismatch)));
+        assert_eq!(fs::read(&rebuild_path).unwrap(), b"interrupted rebuild");
+
+        let db = open_databases(dir.path()).unwrap();
+        let actual = db.load_checkpoint().unwrap().unwrap();
+
+        assert_eq!(actual.lib, expected.lib);
+        assert_eq!(actual.lib_slot, expected.lib_slot);
+    }
+
+    #[test]
+    fn existing_replicated_state_without_control_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        drop(open_databases(dir.path()).unwrap());
+
+        let control_path = dir.path().join(super::CONTROL_DATABASE_FILE);
+        fs::remove_file(&control_path).unwrap();
+
+        assert!(matches!(
+            open_databases(dir.path()),
+            Err(Error::InvalidLocalState(
+                "control database is missing or empty for existing replicated state"
+            ))
+        ));
+        assert!(!control_path.exists());
+    }
+
     #[test]
     fn a_full_publication_queue_does_not_apply_the_next_write() {
         let dir = TempDir::new().unwrap();
         let capacity = 3;
-        let mut db = Databases::open(dir.path(), capacity.try_into().unwrap()).unwrap();
+        let mut db = Databases::open(
+            dir.path(),
+            &TEST_CHANNEL_ID.into(),
+            capacity.try_into().unwrap(),
+        )
+        .unwrap();
         db.commit_local_write(
             TxId::generate(),
             &transaction("CREATE TABLE items(value TEXT)"),
@@ -1629,7 +1954,7 @@ pub mod tests {
     fn publication_and_rebuild_make_room_for_new_writes() {
         let dir = TempDir::new().unwrap();
         let capacity = 2.try_into().unwrap();
-        let mut db = Databases::open(dir.path(), capacity).unwrap();
+        let mut db = Databases::open(dir.path(), &TEST_CHANNEL_ID.into(), capacity).unwrap();
         let schema = transaction("CREATE TABLE items(value TEXT)");
 
         db.commit_local_write(TxId::generate(), &schema, MAX_INSCRIPTION_SIZE)
@@ -1642,7 +1967,7 @@ pub mod tests {
             .unwrap();
         drop(db);
 
-        let mut db = Databases::open(dir.path(), capacity).unwrap();
+        let mut db = Databases::open(dir.path(), &TEST_CHANNEL_ID.into(), capacity).unwrap();
         assert!(matches!(
             db.commit_local_write(TxId::generate(), &insert("overflow"), MAX_INSCRIPTION_SIZE),
             Err(Error::PublishPending)
