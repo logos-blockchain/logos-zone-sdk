@@ -1370,7 +1370,7 @@ mod tests {
         .payload;
         let version_offset = PAYLOAD_MARKER.len();
         unsupported[version_offset..version_offset + size_of::<u16>()]
-            .copy_from_slice(&3u16.to_le_bytes());
+            .copy_from_slice(&4u16.to_le_bytes());
 
         let following = encoded_write(&transaction(
             "CREATE TABLE following_write(value INTEGER)",

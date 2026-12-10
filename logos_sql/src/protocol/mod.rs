@@ -19,7 +19,8 @@ mod fixtures;
 
 // Every payload starts with this marker, version and body encoding.
 pub const PAYLOAD_MARKER: [u8; 9] = *b"LOGOS_SQL";
-const PAYLOAD_VERSION: u16 = 2;
+// Version 2 was used for both single writes and batches.
+const PAYLOAD_VERSION: u16 = 3;
 const PAYLOAD_HEADER_LEN: usize = PAYLOAD_MARKER.len() + size_of::<u16>() + 1;
 
 // Allow up to 64 MiB before compression. This caps decompression allocations;
@@ -486,6 +487,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_single_writes_batches_and_future_payloads_are_rejected() {
+        let write = ChannelWrite {
+            tx_id: TxId::from([3; 32]),
+            transaction: Transaction::new(vec![
+                Statement::new("SELECT 1".to_owned(), Vec::new()).unwrap(),
+            ])
+            .unwrap(),
+            captured_function_calls: CapturedFunctionCalls::empty(),
+        };
+        let batch = super::ChannelBatch::new(vec![write.clone()]).unwrap();
+
+        for (version, body) in [
+            (2u16, write.encode_to_vec()),
+            (2, batch.encode_to_vec()),
+            (4, batch.encode_to_vec()),
+        ] {
+            let mut payload = super::PAYLOAD_MARKER.to_vec();
+            payload.extend_from_slice(&version.to_le_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&body);
+
+            assert!(matches!(
+                super::ChannelBatch::decode(&payload),
+                Err(crate::Error::InvalidPayload(
+                    "protocol version is not supported"
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn payload_rejects_trailing_bytes() {
         let transaction = Transaction::new(vec![
             Statement::new("SELECT 1".to_owned(), Vec::new()).expect("statement should be valid"),
@@ -517,7 +549,7 @@ mod tests {
         };
 
         let plain = hex::decode(concat!(
-            "4c4f474f535f53514c020000",
+            "4c4f474f535f53514c030000",
             "0100",
             "0303030303030303030303030303030303030303030303030303030303030303",
             "010000000800000053454c45435420310000000000000000"
@@ -525,7 +557,7 @@ mod tests {
         .expect("fixture should be valid hex");
 
         let expected = hex::decode(concat!(
-            "4c4f474f535f53514c0200013a000000",
+            "4c4f474f535f53514c0300013a000000",
             "7801636460260018191818388038d8d5c7d53944c110c80403002af9027c"
         ))
         .expect("fixture should be valid hex");
