@@ -266,14 +266,23 @@ impl TxLimits {
     /// Whether `tx` fits: its size, and the data of each of its ops.
     #[must_use]
     pub fn fits(self, tx: &SignedOps<Unverified, StandardMode>) -> bool {
-        let within = |len: usize, limit: u32| u32::try_from(len).is_ok_and(|len| len <= limit);
-        within(tx.encoded_length(), self.max_tx_size)
-            && tx.op_refs_iter().all(|op| match op {
-                OpRef::ChannelInscribe(op) => within(op.inscription.len(), self.max_op_data_size),
-                OpRef::ChannelDeposit(op) => within(op.metadata.len(), self.max_op_data_size),
-                _ => true,
-            })
+        within(tx.encoded_length(), self.max_tx_size) && self.fits_ops(tx.op_refs_iter())
     }
+
+    /// Whether the data of each of `ops` fits.
+    #[must_use]
+    pub fn fits_ops<'a>(self, ops: impl IntoIterator<Item = OpRef<'a>>) -> bool {
+        ops.into_iter().all(|op| match op {
+            OpRef::ChannelInscribe(op) => within(op.inscription.len(), self.max_op_data_size),
+            OpRef::ChannelDeposit(op) => within(op.metadata.len(), self.max_op_data_size),
+            _ => true,
+        })
+    }
+}
+
+/// Whether `len` bytes are within `limit`.
+fn within(len: usize, limit: u32) -> bool {
+    u32::try_from(len).is_ok_and(|len| len <= limit)
 }
 
 impl From<&LimitsResponseBody> for TxLimits {

@@ -828,6 +828,22 @@ where
         Ok(())
     }
 
+    /// Refuse ops whose data breaks the era's limits, before funding them.
+    fn ensure_fits_ops<'a>(&self, ops: impl IntoIterator<Item = OpRef<'a>>) -> Result<(), Error> {
+        match self.limits {
+            Some(held) if !held.limits.fits_ops(ops) => Err(Error::OverLimits),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse a tx that breaks the era's limits.
+    fn ensure_fits(&self, tx: &SignedOps<Unverified, StandardMode>) -> Result<(), Error> {
+        match self.limits {
+            Some(held) if !held.limits.fits(tx) => Err(Error::OverLimits),
+            _ => Ok(()),
+        }
+    }
+
     fn ensure_ready(&self) -> Result<(), Error> {
         if !self.is_ready() {
             return Err(Error::Unavailable {
@@ -850,13 +866,19 @@ where
         self.ensure_fundable()?;
 
         let parent = self.compute_publish_parent();
+        let signer = self.signing_key.public_key().into_unverified();
+        let inscribe_op = InscriptionOp {
+            channel_id: self.channel_id,
+            inscription: data.clone(),
+            parent,
+            signer,
+        };
+        self.ensure_fits_ops([OpRef::ChannelInscribe(&inscribe_op)])?;
         let (signed_tx, new_msg_id, pre_fund) = create_inscribe_tx(
             &self.node,
             &self.config.funding,
-            self.channel_id,
             &self.signing_key,
-            data.clone(),
-            parent,
+            inscribe_op,
         )
         .await?;
         let id = signed_tx.hash();
@@ -874,7 +896,7 @@ where
             parent_msg: parent,
             this_msg: new_msg_id,
             payload: data.clone(),
-            signer: Some(self.signing_key.public_key().into_unverified()),
+            signer: Some(signer),
         };
 
         // Safe to unwrap — `ensure_ready` checks state.
@@ -960,6 +982,7 @@ where
             ],
         );
 
+        self.ensure_fits_ops(ops.iter().map(OpRef::from))?;
         let (tx, transfer_proof, pre_fund) =
             fund_ops(&self.node, &self.config.funding, ops).await?;
         let tx_hash = tx.hash();
@@ -1095,6 +1118,7 @@ where
         let (ops, parent, msg_id) =
             self.wrap_bundle_ops(&inscribe, vec![Op::ChannelTransfer(transfer_op)]);
 
+        self.ensure_fits_ops(ops.iter().map(OpRef::from))?;
         let (tx, transfer_proof, pre_fund) =
             fund_ops(&self.node, &self.config.funding, ops).await?;
         let tx_hash = tx.hash();
@@ -1608,6 +1632,7 @@ where
         msg_id: MsgId,
     ) -> Result<PublishReceipt, Error> {
         self.ensure_ready()?;
+        self.ensure_fits(&tx)?;
 
         let id = tx.hash();
         // A hand-built tx chains where it was prepared. One whose inscription

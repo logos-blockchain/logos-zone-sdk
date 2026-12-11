@@ -632,6 +632,73 @@ async fn a_restored_entry_over_the_limits_is_orphaned_on_the_first_block() {
     );
 }
 
+/// A sequencer on a fresh channel of `node`, once ready.
+async fn ready_on(node: MockNode) -> ZoneSequencer<MockNode> {
+    let mut sequencer = ZoneSequencer::init(
+        ChannelId::from([0; 32]),
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        funding_config(),
+        None,
+    );
+    while !matches!(sequencer.next_event().await, Event::Ready) {}
+    sequencer
+}
+
+/// An inscription over the era's op data limit is refused before it is
+/// funded; one within the limit is queued.
+#[tokio::test]
+async fn publish_refuses_an_inscription_over_the_op_data_limit() {
+    let (mut node, _posted_txs) = MockNode::with_posted_channel();
+    node.limits = limits_queue([tight_limits_at(0)]);
+    let (funding_requests, mut funded) = mpsc::channel(1);
+    node.funding_priority_fees = Some(funding_requests);
+    let mut sequencer = ready_on(node).await;
+
+    let refused = sequencer
+        .handle()
+        .publish(Inscription::new_unchecked(b"five!".to_vec()))
+        .await;
+    assert!(matches!(refused, Err(Error::OverLimits)), "got {refused:?}");
+    assert!(
+        funded.try_recv().is_err(),
+        "the refused inscription was funded"
+    );
+
+    sequencer
+        .handle()
+        .publish(Inscription::new_unchecked(b"four".to_vec()))
+        .await
+        .expect("an inscription within the limit is queued");
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 1);
+}
+
+/// A caller's tx over the era's tx size limit is refused at submit.
+#[tokio::test]
+async fn submit_signed_tx_refuses_a_tx_over_the_size_limit() {
+    let (mut node, _posted_txs) = MockNode::with_posted_channel();
+    node.limits = limits_queue([LimitsResponseBody {
+        max_transactions_size: 1,
+        ..unbounded_limits()
+    }]);
+    let mut sequencer = ready_on(node).await;
+
+    let (tx, msg_id, inscription_sig) = sequencer
+        .handle()
+        .prepare_tx(
+            Ops::new(FORK_DIGEST, TxList::new_unchecked(Vec::new())),
+            Inscription::new_unchecked(b"a".to_vec()),
+        )
+        .unwrap();
+    let signed_tx =
+        SignedOps::from_parts(tx, OpProofs::from([OpProof::Ed25519Sig(inscription_sig)]))
+            .expect("a valid inscription-only tx");
+
+    let refused = sequencer.handle().submit_signed_tx(signed_tx, msg_id);
+    assert!(matches!(refused, Err(Error::OverLimits)), "got {refused:?}");
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 0);
+}
+
 /// The limits are fetched again on the first block of another era and not
 /// before: a pending tx that breaks the new era's limits is orphaned on that
 /// block.
@@ -672,6 +739,37 @@ async fn a_failed_limits_fetch_keeps_the_held_limits_until_the_next_block() {
         orphaned_per_block(&mut sequencer, 3).await,
         vec![Vec::new(), Vec::new(), vec![tx_hash]],
         "judged by the held limits while the fetch fails, by the new ones once it succeeds"
+    );
+}
+
+/// A looser era sheds nothing, whether or not its limits are fetched: every
+/// pending entry fits the previous era's limits, judged by every block.
+#[tokio::test]
+async fn a_looser_era_sheds_nothing_while_its_limits_fetch_fails() {
+    let limits_failures = Arc::new(AtomicUsize::new(0));
+    let (mut sequencer, _tx_hash) = restored_with_long_pending(MockNode {
+        later_eras: era_1_from_slot_1000(),
+        limits: limits_queue([
+            LimitsResponseBody {
+                max_op_data_size: 8,
+                ..unbounded_limits()
+            },
+            LimitsResponseBody {
+                slot: 1_001,
+                ..unbounded_limits()
+            },
+        ]),
+        limits_failures: Arc::clone(&limits_failures),
+        scripts: live_blocks(&[(1, 1), (2, 1_001), (3, 1_002)]),
+        ..MockNode::default()
+    });
+    while !matches!(sequencer.next_event().await, Event::Ready) {}
+    limits_failures.store(1, Ordering::SeqCst);
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 3).await,
+        vec![Vec::new(); 3],
+        "an 8-byte entry under an 8-byte limit, then under no limit"
     );
 }
 
