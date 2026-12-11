@@ -16,6 +16,7 @@ use lb_zone_sdk::{
     node_types::{ChannelId, MsgId},
     sequencer::SequencerCheckpoint,
 };
+use libsqlite3_sys::{SQLITE_ERROR_RETRY, SQLITE_ERROR_SNAPSHOT};
 use rusqlite::{
     Connection, ErrorCode as SqliteErrorCode, OpenFlags, OptionalExtension as _, Row,
     TransactionBehavior,
@@ -29,25 +30,12 @@ use rusqlite::{
 use crate::{
     error::Error,
     functions::FunctionOverrides,
-    protocol::{ChannelWrite, EncodedWrite, MAX_BODY_BYTES, Transaction, TxId},
+    protocol::{ChannelWrite, EncodedWrite, Transaction, TxId},
+    replay::{MAX_SQL_BYTES, MAX_SQL_STEPS, SQL_PROGRESS_INTERVAL, check_sqlite_build},
     status::{Displacement, DisplacementReason, WriteStatus},
 };
 
 const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
-// One allowance for all statements in an application transaction. Charge 1,000
-// steps per statement plus each progress callback, so many short statements
-// cannot avoid the limit. Count work rather than elapsed time so slower
-// replicas do not reject more writes.
-// This is a replication rule, not a per-node tuning option. Changes to this
-// limit or the SQLite execution engine require coordinated upgrades.
-const MAX_SQL_STEPS: u64 = 10_000_000;
-const SQL_PROGRESS_INTERVAL: i32 = 1_000;
-
-// SQL-generated values and complete rows must fit the same 64 MiB allowance
-// as an uncompressed write. A step budget alone cannot bound a large blob
-// operation. These limits do not cap the total data written by a transaction.
-const MAX_SQL_BYTES: i32 = MAX_BODY_BYTES as i32;
 
 const LIB_DATABASE_FILE: &str = "LIB.db";
 const LIVE_DATABASE_FILE: &str = "LIVE.db";
@@ -443,6 +431,8 @@ impl Databases {
         channel_id: &ChannelId,
         max_pending_writes: NonZeroUsize,
     ) -> Result<Self, Error> {
+        check_sqlite_build()?;
+
         let lib_path = directory.join(LIB_DATABASE_FILE);
         let live_path = directory.join(LIVE_DATABASE_FILE);
         let control_path = directory.join(CONTROL_DATABASE_FILE);
@@ -1367,7 +1357,7 @@ fn is_deterministic_sql_error(error: &rusqlite::Error) -> bool {
     if error.sqlite_error().is_some_and(|error| {
         matches!(
             error.extended_code,
-            rusqlite::ffi::SQLITE_ERROR_RETRY | rusqlite::ffi::SQLITE_ERROR_SNAPSHOT
+            SQLITE_ERROR_RETRY | SQLITE_ERROR_SNAPSHOT
         )
     }) {
         return false;

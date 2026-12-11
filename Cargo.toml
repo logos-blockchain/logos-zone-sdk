@@ -32,6 +32,7 @@ lb-testing-framework             = { default-features = false, git = "https://gi
 lb-time                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-time", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
 lb-utils                         = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-utils", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
 lb-zone-sdk                      = { default-features = false, package = "logos-blockchain-zone-sdk", path = "zone-sdk" }
+libsqlite3-sys                   = { default-features = false, version = "=0.39.1" }
 logos-blockchain-client          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain-module.git", rev = "60a768f7f1ba27759a5e9161e7dd30d23b620a40" }
 logos-blockchain-tests           = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
 logos-blockchain-zone-tests      = { default-features = false, path = "tests/zone-sdk" }
@@ -40,7 +41,7 @@ num-bigint                       = { default-features = false, version = "0.4" }
 rand                             = { default-features = false, version = "0.8" }
 reqwest                          = { default-features = false, version = "0.12" }
 rpds                             = { default-features = false, version = "1" }
-rusqlite                         = { default-features = false, version = "0.41" }
+rusqlite                         = { default-features = false, version = "=0.41.1" }
 serde                            = { default-features = false, version = "1.0" }
 serde_json                       = { default-features = false, version = "1.0" }
 tempfile                         = { default-features = false, version = "3" }

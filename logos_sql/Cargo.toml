@@ -21,6 +21,7 @@ lb-key-management-system-service = { workspace = true }
 lb-log-targets                   = { workspace = true }
 lb-utils                         = { workspace = true }
 lb-zone-sdk                      = { workspace = true }
+libsqlite3-sys                   = { workspace = true }
 rand                             = { features = ["getrandom"], workspace = true }
 reqwest                          = { workspace = true }
 rusqlite                         = { features = ["backup", "bundled", "fallible_uint", "functions", "hooks", "limits"], workspace = true }
