@@ -53,6 +53,13 @@ Logos SQL writes payload version 3 and uses local database schema version 1.
 Version 2 was used for both single writes and batches. The runtime rejects
 unsupported payloads individually and continues following the channel.
 
+Payload v3 uses bundled SQLite 3.54.1 and fixed execution limits. SQLite's
+query planner and opcode counts affect whether a write is accepted. Startup
+checks the linked SQLite source ID and compile options before opening local
+state. Exact dependency requirements select the bundled release in downstream
+lockfiles. Review replay compatibility and choose a payload version and rollout
+policy before changing the engine, its compile options, or execution limits.
+
 To start fresh with v3, point every participant at the same new channel and give
 each its own fresh state directory. All participants on that channel must support
 v3. The new deployment starts empty. Preserve the old channel and state directories

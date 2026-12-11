@@ -18,6 +18,7 @@ mod functions;
 mod logos_sql;
 mod protocol;
 mod publication;
+mod replay;
 mod runtime;
 mod sql;
 mod status;

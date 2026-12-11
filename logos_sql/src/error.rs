@@ -47,6 +47,13 @@ pub enum Error {
     #[error("SQL parameter representation is not supported by \u{3bb}SQL")]
     UnsupportedParameter,
 
+    /// The linked `SQLite` build cannot replay the supported payload version.
+    #[error("SQLite build is incompatible with Logos SQL payload v{payload_version}: {detail}")]
+    UnsupportedSqliteBuild {
+        payload_version: u16,
+        detail: String,
+    },
+
     /// Participant-local bookkeeping is missing or malformed.
     #[error("invalid local state: {0}")]
     InvalidLocalState(&'static str),
