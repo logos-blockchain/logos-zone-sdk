@@ -31,6 +31,10 @@ impl SlotClock {
         self.eras = eras;
     }
 
+    pub(super) const fn era_schedule(&self) -> &EraTimingSchedule {
+        &self.eras
+    }
+
     pub(super) fn observe_slot(&mut self, observed_slot: Slot) {
         self.last_observed_slot = observed_slot;
         self.last_observed_at = Instant::now();

@@ -61,7 +61,8 @@ where
 {
     /// Enqueue an inscription onto the zone's channel.
     ///
-    /// First funds the transaction from the node's wallet
+    /// Refuses an inscription over the era's op data limit with
+    /// [`Error::OverLimits`]. Then funds the transaction from the node's wallet
     /// ([`SequencerConfig::funding`](super::SequencerConfig::funding), one
     /// HTTP round-trip) and signs the funded hash; a funding failure returns
     /// an error without mutating state. Then records the inscription as
@@ -108,7 +109,8 @@ where
 
     /// Enqueue a [`SignedOps`] associated with a [`MsgId`] for posting.
     ///
-    /// Synchronously records the tx as pending and queues a
+    /// A tx over the era's limits is refused with [`Error::OverLimits`].
+    /// Otherwise synchronously records the tx as pending and queues a
     /// `post_transaction` future onto the drive loop's in-flight pool — the
     /// post runs the next time the drive loop polls `next_event`. The
     /// returned [`PublishReceipt`] reflects the queued state, not a network

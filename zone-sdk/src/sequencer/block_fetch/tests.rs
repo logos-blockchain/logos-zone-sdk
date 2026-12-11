@@ -23,7 +23,7 @@ use lb_core::{
 use lb_groth16::Fr;
 use lb_key_management_system_service::keys::{Ed25519Key, Ed25519Signature};
 
-use super::*;
+use super::{super::state::TxLimits, *};
 use crate::{
     adapter::DepositEvent,
     test_support::{
@@ -780,7 +780,14 @@ fn config_in_block_does_not_advance_channel_tip() {
 
     // The stale one lost its position to the mined I2; the live one goes
     // with the config landing, which takes the not-yet-mined tail.
-    let shed = state.shed_block(block, channel_id, true, Slot::genesis(), 0);
+    let shed = state.shed_block(
+        block,
+        channel_id,
+        true,
+        Slot::genesis(),
+        0,
+        TxLimits::UNBOUNDED,
+    );
     let shed_hashes: HashSet<TxHash> = shed.displaced.iter().map(Displaced::tx_hash).collect();
     assert_eq!(
         shed_hashes,
@@ -1168,7 +1175,9 @@ async fn drive_with(
         // Split by kind: the assertions check each kind's own order.
         let mut shed = Vec::new();
         let mut shed_other = Vec::new();
-        let displaced = s.shed_block(tip, channel_id, true, lib_slot, 0).displaced;
+        let displaced = s
+            .shed_block(tip, channel_id, true, lib_slot, 0, TxLimits::UNBOUNDED)
+            .displaced;
         for entry in displaced {
             match entry {
                 Displaced::Own(tx) => shed.push(*tx),
@@ -2608,9 +2617,16 @@ async fn finalized_inscription_is_not_reported_orphaned() {
     let s = state.as_mut().unwrap();
     assert_eq!(s.pending_publish_count(), 0);
     assert!(
-        s.shed_block(header_id(3), channel_id, true, Slot::genesis(), 0)
-            .displaced
-            .is_empty(),
+        s.shed_block(
+            header_id(3),
+            channel_id,
+            true,
+            Slot::genesis(),
+            0,
+            TxLimits::UNBOUNDED,
+        )
+        .displaced
+        .is_empty(),
         "nothing pending to shed: a resurrected finalized entry would be reported orphaned here"
     );
 }
