@@ -5435,6 +5435,7 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "libsqlite3-sys",
  "logos-blockchain-binary-codec",
  "logos-blockchain-core",
  "logos-blockchain-groth16",

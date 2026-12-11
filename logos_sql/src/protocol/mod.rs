@@ -20,7 +20,7 @@ mod fixtures;
 // Every payload starts with this marker, version and body encoding.
 pub const PAYLOAD_MARKER: [u8; 9] = *b"LOGOS_SQL";
 // Version 2 was used for both single writes and batches.
-const PAYLOAD_VERSION: u16 = 3;
+pub const PAYLOAD_VERSION: u16 = 3;
 const PAYLOAD_HEADER_LEN: usize = PAYLOAD_MARKER.len() + size_of::<u16>() + 1;
 
 // Allow up to 64 MiB before compression. This caps decompression allocations;
