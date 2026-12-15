@@ -460,8 +460,6 @@ impl Databases {
 
         match open_versioned_database(&control_path)? {
             Some(control) => {
-                check_channel(&control, channel_id)?;
-
                 if (!lib_initialized || !live_initialized)
                     && control.query_row(HAS_CHECKPOINT, [], |row| row.get(0))?
                 {
