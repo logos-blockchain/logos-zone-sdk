@@ -123,11 +123,9 @@ pub struct MockNode {
     pub slots_per_epoch: NonZero<u64>,
     pub genesis_time: time::UtcDateTime,
     pub later_eras: BTreeMap<u32, EraTiming>,
-    /// Successive `limits()` calls consume these; the last is reused once the
-    /// queue would run dry.
-    pub limits: Arc<Mutex<VecDeque<LimitsResponseBody>>>,
-    /// How many `limits()` calls fail before `limits` is served normally.
-    pub limits_failures: Arc<AtomicUsize>,
+    /// Successive `limits()` calls consume these answers, `Err` a failed
+    /// call; the last is reused once the queue would run dry.
+    pub limits: Arc<Mutex<VecDeque<Result<LimitsResponseBody, ()>>>>,
 }
 
 /// Limits nothing breaks, of the era of slot 0.
@@ -168,8 +166,7 @@ impl Default for MockNode {
             slots_per_epoch: NonZero::new(1_000).unwrap(),
             genesis_time: time::UtcDateTime::UNIX_EPOCH,
             later_eras: BTreeMap::new(),
-            limits: Arc::new(Mutex::new(VecDeque::from([unbounded_limits()]))),
-            limits_failures: Arc::new(AtomicUsize::new(0)),
+            limits: Arc::new(Mutex::new(VecDeque::from([Ok(unbounded_limits())]))),
         }
     }
 }
@@ -217,30 +214,22 @@ impl adapter::Node for MockNode {
     }
 
     async fn limits(&self) -> Result<LimitsResponseBody, lb_common_http_client::Error> {
-        if self
-            .limits_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err(lb_common_http_client::Error::Client(
-                "limits fetch failed".to_owned(),
-            ));
-        }
         let mut queue = self.limits.lock().expect("mock limits lock");
-        Ok(if queue.len() > 1 {
+        let answer = if queue.len() > 1 {
             queue.pop_front().expect("len checked")
         } else {
-            queue
-                .front()
-                .map_or_else(unbounded_limits, |limits| LimitsResponseBody {
+            match queue.front() {
+                None => Ok(unbounded_limits()),
+                Some(Ok(limits)) => Ok(LimitsResponseBody {
                     slot: limits.slot,
                     max_transactions: limits.max_transactions,
                     max_transactions_size: limits.max_transactions_size,
                     max_op_data_size: limits.max_op_data_size,
-                })
-        })
+                }),
+                Some(Err(())) => Err(()),
+            }
+        };
+        answer.map_err(|()| lb_common_http_client::Error::Client("limits fetch failed".to_owned()))
     }
 
     async fn time_info(&self) -> Result<TimeInfo, lb_common_http_client::Error> {

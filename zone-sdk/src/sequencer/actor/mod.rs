@@ -56,9 +56,9 @@ where
     }
 
     /// Ingest one live block event into local state. On any per-block error
-    /// (block processing, channel-state refresh) the stream is dropped so
-    /// the reconnect path retries the same event, and `Err(())` is returned
-    /// — the caller maps that to `handle_stream_drop`.
+    /// (block processing, channel-state refresh, limits fetch) the stream is
+    /// dropped so the reconnect path retries the same event, and `Err(())`
+    /// is returned — the caller maps that to `handle_stream_drop`.
     async fn process_block_event(
         &mut self,
         block_event: &ProcessedBlockEvent,
@@ -76,7 +76,15 @@ where
                 self.blocks_stream = None;
             })?;
 
-        self.refresh_limits_at(block_event.tip_slot).await;
+        self.refresh_limits_at(block_event.tip_slot)
+            .await
+            .map_err(|err| {
+                error!(
+                    target: TARGET,
+                    "Failed to fetch the limits of the block's era; dropping stream so reconnect retries: {err}"
+                );
+                self.blocks_stream = None;
+            })?;
 
         let result = handle_block_event(
             block_event,

@@ -290,24 +290,20 @@ where
     }
 
     /// Takes the node's limits again when a block at `tip_slot` is the first
-    /// seen in an era other than the one the held limits are of. A failed
-    /// fetch keeps the held limits for the next block to retry.
-    pub(super) async fn refresh_limits_at(&mut self, tip_slot: Slot) {
+    /// seen in an era other than the one the held limits are of. No block is
+    /// judged by another era's limits: a failed fetch is returned instead.
+    pub(super) async fn refresh_limits_at(&mut self, tip_slot: Slot) -> Result<(), Error> {
         let Some(eras) = self.slot_clock.as_ref().map(SlotClock::era_schedule) else {
-            return;
+            return Ok(());
         };
         if self
             .limits
             .is_some_and(|held| held.era == eras.at_slot(tip_slot).era)
         {
-            return;
+            return Ok(());
         }
-        match Self::fetch_limits(&self.node, eras).await {
-            Ok(limits) => self.limits = Some(limits),
-            Err(err) => {
-                warn!(target: TARGET, "Failed to fetch the node's limits for the new era: {err}");
-            }
-        }
+        self.limits = Some(Self::fetch_limits(&self.node, eras).await?);
+        Ok(())
     }
 
     async fn open_block_stream(&mut self) -> bool {
