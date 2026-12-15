@@ -146,6 +146,12 @@ const SELECT_CHECKPOINT: &str = "
     WHERE singleton = 1
 ";
 
+const HAS_CHECKPOINT: &str = "
+    SELECT checkpoint IS NOT NULL
+    FROM __logos_sql_state
+    WHERE singleton = 1
+";
+
 // Application handling is independent of chain status and rebuild recovery.
 // The identity changes on each new displacement, not on redelivery.
 const RECORD_DISPLACEMENT: &str = "
@@ -453,7 +459,17 @@ impl Databases {
         let live_initialized = open_versioned_database(&live_path)?.is_some();
 
         match open_versioned_database(&control_path)? {
-            Some(control) => check_channel(&control, channel_id)?,
+            Some(control) => {
+                check_channel(&control, channel_id)?;
+
+                if (!lib_initialized || !live_initialized)
+                    && control.query_row(HAS_CHECKPOINT, [], |row| row.get(0))?
+                {
+                    return Err(Error::InvalidLocalState(
+                        "LIB.db or LIVE.db is missing or empty for a saved checkpoint",
+                    ));
+                }
+            }
             None if lib_initialized || live_initialized => {
                 return Err(Error::InvalidLocalState(
                     "control database is missing or empty for existing replicated state",
@@ -1729,7 +1745,9 @@ pub mod tests {
     fn fresh_databases_record_the_schema_version_and_recover_empty_files() {
         let dir = TempDir::new().unwrap();
 
-        // A previous initialization may have stopped after creating a file.
+        // Initialization can stop after creating control and an empty LIB file.
+        let control_path = dir.path().join(super::CONTROL_DATABASE_FILE);
+        drop(super::open_control(&control_path, &TEST_CHANNEL_ID.into()).unwrap());
         drop(Connection::open(dir.path().join(super::LIB_DATABASE_FILE)).unwrap());
         drop(open_databases(dir.path()).unwrap());
 
@@ -1910,6 +1928,33 @@ pub mod tests {
             ))
         ));
         assert!(!control_path.exists());
+    }
+
+    #[test]
+    fn saved_checkpoint_requires_both_replicated_databases() {
+        for name in [super::LIB_DATABASE_FILE, super::LIVE_DATABASE_FILE] {
+            let dir = TempDir::new().unwrap();
+            let db = open_databases(dir.path()).unwrap();
+            db.persist_checkpoint(&checkpoint(7, 42)).unwrap();
+            drop(db);
+
+            let missing_path = dir.path().join(name);
+            fs::remove_file(&missing_path).unwrap();
+            let rebuild_path = dir.path().join(super::REBUILD_DATABASE_FILE);
+            fs::write(&rebuild_path, b"interrupted rebuild").unwrap();
+
+            assert!(
+                matches!(
+                    open_databases(dir.path()),
+                    Err(Error::InvalidLocalState(
+                        "LIB.db or LIVE.db is missing or empty for a saved checkpoint"
+                    ))
+                ),
+                "opening state with a checkpoint should fail when {name} is missing"
+            );
+            assert!(!missing_path.exists());
+            assert_eq!(fs::read(&rebuild_path).unwrap(), b"interrupted rebuild");
+        }
     }
 
     #[test]
