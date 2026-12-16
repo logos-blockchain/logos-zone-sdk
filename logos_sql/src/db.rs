@@ -13,7 +13,7 @@ use std::{
 };
 
 use lb_zone_sdk::{
-    node_types::{ChannelId, MsgId},
+    node_types::{ChannelId, MsgId, Slot},
     sequencer::SequencerCheckpoint,
 };
 use libsqlite3_sys::{SQLITE_ERROR_RETRY, SQLITE_ERROR_SNAPSHOT};
@@ -35,6 +35,8 @@ use crate::{
     status::{Displacement, DisplacementReason, WriteStatus},
 };
 
+mod batch;
+
 const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const LIB_DATABASE_FILE: &str = "LIB.db";
@@ -45,7 +47,7 @@ const REBUILD_DATABASE_FILE: &str = "LIVE.rebuild.db";
 // Local storage has its own version, independent of the channel payload.
 // Version 0 with existing tables is legacy state and requires an explicit
 // reset.
-const DATABASE_SCHEMA_VERSION: i32 = 1;
+const DATABASE_SCHEMA_VERSION: i32 = 2;
 
 const BACKUP_PAGES_PER_STEP: i32 = 128;
 const BACKUP_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -60,6 +62,7 @@ const PENDING_PUBLISH_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS __logos_sql_pending_publish (
         sequence INTEGER PRIMARY KEY,
         tx_id BLOB NOT NULL UNIQUE CHECK (length(tx_id) = 32),
+        steps INTEGER NOT NULL CHECK (steps > 0),
         payload BLOB NOT NULL
     ) STRICT;
 ";
@@ -70,6 +73,11 @@ const APPLIED_WRITE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS __logos_sql_applied_writes (
         tx_id BLOB PRIMARY KEY CHECK (length(tx_id) = 32),
         content_digest BLOB NOT NULL CHECK (length(content_digest) = 32)
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS __logos_sql_rejected_batches (
+        this_msg BLOB PRIMARY KEY CHECK (length(this_msg) = 32),
+        finalized_at INTEGER
     ) STRICT;
 ";
 
@@ -192,12 +200,12 @@ const INSERT_REJECTED_WRITE: &str = "
 ";
 
 const INSERT_PENDING_PUBLISH: &str = "
-    INSERT INTO __logos_sql_pending_publish (tx_id, payload)
-    VALUES (?1, ?2)
+    INSERT INTO __logos_sql_pending_publish (tx_id, payload, steps)
+    VALUES (?1, ?2, ?3)
 ";
 
 const SELECT_PENDING_PUBLISH: &str = "
-    SELECT tx_id, payload
+    SELECT tx_id, payload, steps
     FROM __logos_sql_pending_publish
     ORDER BY sequence
 ";
@@ -311,12 +319,15 @@ const UNSUPPORTED_FUNCTIONS: [&str; 9] = [
 /// source used to recover the publication.
 pub struct PendingPublish {
     pub tx_id: TxId,
+    /// Measured locally, never taken from an incoming payload.
+    pub steps: u64,
     pub payload: Vec<u8>,
 }
 
 /// Raw database representation of a pending publication.
 struct StoredPendingPublish {
     tx_id: Vec<u8>,
+    steps: u64,
     payload: Vec<u8>,
 }
 
@@ -325,6 +336,7 @@ impl StoredPendingPublish {
         Ok(Self {
             tx_id: row.get(0)?,
             payload: row.get(1)?,
+            steps: row.get(2)?,
         })
     }
 }
@@ -381,8 +393,15 @@ impl ApplicationHooks {
         Ok(hooks)
     }
 
-    fn arm(&self) {
+    fn reset_budget(&self) {
         self.work.store(0, Ordering::Relaxed);
+    }
+
+    fn steps(&self) -> u64 {
+        self.work.load(Ordering::Relaxed)
+    }
+
+    fn arm(&self) {
         self.armed.store(true, Ordering::Relaxed);
     }
 
@@ -405,18 +424,20 @@ pub struct LiveRebuild {
     path: PathBuf,
 }
 
-impl LiveRebuild {
-    pub(crate) fn apply_write(&mut self, write: &ChannelWrite) -> Result<(), Error> {
-        apply_channel_write(&mut self.database, write)
-    }
-}
-
 impl Deref for ReplicatedDatabase {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
         &self.connection
     }
+}
+
+/// Finalized targets carry the checkpoint slot that covers this inscription.
+pub enum ApplyTarget<'a> {
+    Live,
+    Lib(Slot),
+    LibAndLive(Slot),
+    Rebuild(&'a mut LiveRebuild),
 }
 
 /// Owns the participant-local database connections.
@@ -515,6 +536,7 @@ impl Databases {
     pub(crate) fn persist_checkpoint(&self, checkpoint: &SequencerCheckpoint) -> Result<(), Error> {
         let encoded = checkpoint.to_bytes()?;
         self.control.execute(UPDATE_CHECKPOINT, [encoded])?;
+        self.prune_finalized_rejections(checkpoint.lib_slot);
         Ok(())
     }
 
@@ -533,6 +555,7 @@ impl Databases {
             [],
         )?;
         transaction.commit()?;
+        self.prune_finalized_rejections(checkpoint.lib_slot);
 
         Ok(())
     }
@@ -637,27 +660,27 @@ impl Databases {
 
     /// Finalizing an already applied or rejected inscription does not change
     /// the state against which a pending local write ran.
-    pub(crate) fn live_processed_write(
+    pub(crate) fn live_processed_batch(
         &self,
         this_msg: MsgId,
-        write: &ChannelWrite,
+        writes: &[ChannelWrite],
     ) -> Result<bool, Error> {
-        let digest: Option<Vec<u8>> = self
-            .live
-            .query_row(SELECT_APPLIED_WRITE, [write.tx_id.as_ref()], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if digest.is_some_and(|digest| digest.as_slice() == write.content_digest()) {
+        if batch::processed_rejection(&self.live, this_msg)? {
             return Ok(true);
         }
 
-        Ok(self.control.query_row(
-            "SELECT EXISTS(SELECT 1 FROM __logos_sql_rejected_writes
-             WHERE this_msg = ?1 AND tx_id = ?2)",
-            params![this_msg.as_ref(), write.tx_id.as_ref()],
-            |row| row.get(0),
-        )?)
+        let mut lookup = self.live.prepare(SELECT_APPLIED_WRITE)?;
+        for write in writes {
+            let digest: Option<Vec<u8>> = lookup
+                .query_row([write.tx_id.as_ref()], |row| row.get(0))
+                .optional()?;
+
+            if digest.is_none_or(|digest| digest.as_slice() != write.content_digest()) {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 
     pub(crate) fn unhandled_displacements(&self) -> Result<Vec<Displacement>, Error> {
@@ -797,28 +820,6 @@ impl Databases {
         Ok(())
     }
 
-    /// Records a channel write that every replica must skip.
-    ///
-    /// Keeping the rejection in participant-local state allows replay to
-    /// advance past invalid input and preserves the reason for later
-    /// application reporting. `tx_id` is absent when the payload could not be
-    /// decoded.
-    pub(crate) fn record_rejected_write(
-        &self,
-        this_msg: MsgId,
-        tx_id: Option<TxId>,
-        reason: &str,
-    ) -> Result<(), Error> {
-        let tx_id = tx_id.map(<[u8; 32]>::from);
-        let tx_id = tx_id.as_ref().map(<[u8; 32]>::as_slice);
-
-        self.control.execute(
-            INSERT_REJECTED_WRITE,
-            params![this_msg.as_ref(), tx_id, reason],
-        )?;
-
-        Ok(())
-    }
     /// Commits application effects and their pending publication together
     /// in `LIVE.db`.
     pub(crate) fn commit_local_write(
@@ -837,7 +838,9 @@ impl Databases {
         let capture = self.live.functions.capture();
         let db_transaction = self.live.connection.transaction()?;
 
+        self.live.hooks.reset_budget();
         apply_statements(&db_transaction, &self.live.hooks, transaction)?;
+        let steps = self.live.hooks.steps();
         let captured_function_calls = capture.finish()?;
         let encoded = EncodedWrite::new(
             tx_id,
@@ -859,7 +862,7 @@ impl Databases {
 
         db_transaction.execute(
             INSERT_PENDING_PUBLISH,
-            params![encoded.tx_id.as_ref(), encoded.payload],
+            params![encoded.tx_id.as_ref(), encoded.payload, steps],
         )?;
         db_transaction.commit()?;
 
@@ -887,36 +890,58 @@ impl Databases {
         Ok(usage)
     }
 
-    /// Applies a newly adopted channel write to the live database.
-    pub(crate) fn apply_adopted_write(&mut self, write: &ChannelWrite) -> Result<(), Error> {
-        apply_channel_write(&mut self.live, write)
-    }
-
-    /// Applies a write only to finalized state while a replacement live image
-    /// is being built from that state.
-    pub(crate) fn apply_finalized_write_to_lib(
+    /// Each database commits the whole batch independently. If a later
+    /// commit fails, redelivery finishes only the missing work.
+    pub(crate) fn apply_batch(
         &mut self,
-        write: &ChannelWrite,
+        msg: MsgId,
+        writes: &[ChannelWrite],
+        target: ApplyTarget<'_>,
     ) -> Result<(), Error> {
-        apply_channel_write(&mut self.lib, write)
+        let (databases, finalized): (&mut [&mut ReplicatedDatabase], _) = match target {
+            ApplyTarget::Live => (&mut [&mut self.live], None),
+            ApplyTarget::Lib(slot) => (&mut [&mut self.lib], Some(slot)),
+            ApplyTarget::LibAndLive(slot) => (&mut [&mut self.lib, &mut self.live], Some(slot)),
+            ApplyTarget::Rebuild(rebuild) => (&mut [&mut rebuild.database], None),
+        };
+
+        let rejected = batch::replay_batch(databases, msg, writes, finalized.map(u64::from))?;
+        batch::record_rejections(&self.control, msg, &rejected)
     }
 
-    /// Applies a finalized channel write to finalized and live state.
-    ///
-    /// Applying to `LIVE.db` as well covers writes first discovered through
-    /// finalized backfill. Writes already applied locally or while adopted
-    /// are skipped using their `TxId`.
+    pub(crate) fn reject_payload(&self, msg: MsgId, error: Error) -> Result<(), Error> {
+        if !error.is_rejection() {
+            return Err(error);
+        }
+
+        batch::record_rejections(&self.control, msg, &[batch::Rejection::new(None, &error)])
+    }
+
+    /// Only a durable checkpoint makes it safe to forget a batch decision.
+    /// Keep the current slot too, so redelivery at that boundary is harmless.
+    fn prune_finalized_rejections(&self, slot: Slot) {
+        for database in [&self.lib, &self.live] {
+            if let Err(error) = database.execute(
+                "DELETE FROM __logos_sql_rejected_batches WHERE finalized_at < ?1",
+                [u64::from(slot)],
+            ) {
+                tracing::warn!(
+                    target: lb_log_targets::logos_sql::APPLIER,
+                    %error,
+                    "failed to prune finalized SQL rejections"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_adopted_write(&mut self, write: &ChannelWrite) -> Result<(), Error> {
+        batch::apply_one(&mut [&mut self.live], write)
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_finalized_write(&mut self, write: &ChannelWrite) -> Result<(), Error> {
-        let content_digest = write.content_digest();
-
-        is_write_applied(&self.lib.connection, write.tx_id, &content_digest)?;
-        is_write_applied(&self.live.connection, write.tx_id, &content_digest)?;
-
-        // LIB and LIVE are separate SQLite files. If LIVE fails after LIB
-        // commits, the checkpoint remains behind. Redelivery then skips LIB
-        // using its applied marker and completes LIVE.
-        apply_channel_write(&mut self.lib, write)?;
-        apply_channel_write(&mut self.live, write)
+        batch::apply_one(&mut [&mut self.lib, &mut self.live], write)
     }
 
     #[cfg(test)]
@@ -947,6 +972,7 @@ impl Databases {
         Ok(Some(PendingPublish {
             tx_id,
             payload: record.payload,
+            steps: record.steps,
         }))
     }
 
@@ -977,6 +1003,7 @@ impl Databases {
             Ok(PendingPublish {
                 tx_id: decode_tx_id(record.tx_id)?,
                 payload: record.payload,
+                steps: record.steps,
             })
         })
         .collect()
@@ -1302,44 +1329,6 @@ fn configure_connection(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-fn apply_channel_write(
-    database: &mut ReplicatedDatabase,
-    write: &ChannelWrite,
-) -> Result<(), Error> {
-    let content_digest = write.content_digest();
-    let replay = database.functions.replay(&write.captured_function_calls);
-    let db_transaction = database.connection.transaction()?;
-
-    if is_write_applied(&db_transaction, write.tx_id, &content_digest)? {
-        return Ok(());
-    }
-
-    if let Err(error) = apply_statements(&db_transaction, &database.hooks, &write.transaction) {
-        if replay.failed() {
-            return Err(Error::InvalidPayload(
-                "captured SQLite function call does not match replay",
-            ));
-        }
-
-        return match error {
-            Error::Database(error) if is_deterministic_sql_error(&error) => {
-                Err(Error::RejectedSql(error))
-            }
-            error => Err(error),
-        };
-    }
-
-    replay.finish()?;
-
-    db_transaction.execute(
-        INSERT_APPLIED_WRITE,
-        params![write.tx_id.as_ref(), content_digest],
-    )?;
-    db_transaction.commit()?;
-
-    Ok(())
-}
-
 fn is_write_applied(
     connection: &Connection,
     tx_id: TxId,
@@ -1405,7 +1394,7 @@ fn is_deterministic_sql_error(error: &rusqlite::Error) -> bool {
 }
 
 fn apply_statements(
-    db_transaction: &rusqlite::Transaction<'_>,
+    db_transaction: &Connection,
     hooks: &ApplicationHooks,
     transaction: &Transaction,
 ) -> Result<(), Error> {
@@ -1437,7 +1426,7 @@ fn apply_statements(
     db_transaction.set_limit(Limit::SQLITE_LIMIT_LENGTH, previous_length)?;
     db_transaction.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, previous_sql_length)?;
 
-    if hooks.work.load(Ordering::Relaxed) > MAX_SQL_STEPS {
+    if hooks.steps() > MAX_SQL_STEPS {
         return Err(Error::ExecutionBudgetExceeded);
     }
 
@@ -1706,7 +1695,7 @@ pub mod tests {
     fn internal_schema_matches_its_versioned_fixtures() {
         assert_eq!(
             super::DATABASE_SCHEMA_VERSION,
-            1,
+            2,
             "select fixtures for the new schema version"
         );
 
@@ -1714,8 +1703,8 @@ pub mod tests {
         let db = open_databases(dir.path()).unwrap();
 
         for (actual, schema) in [
-            (&*db.lib, include_str!("db/fixtures/state-v1.sql")),
-            (&*db.live, include_str!("db/fixtures/state-v1.sql")),
+            (&*db.lib, include_str!("db/fixtures/state-v2.sql")),
+            (&*db.live, include_str!("db/fixtures/state-v2.sql")),
             (&db.control, include_str!("db/fixtures/control-v1.sql")),
         ] {
             let expected = Connection::open_in_memory().unwrap();
@@ -1801,7 +1790,7 @@ pub mod tests {
                 Err(Error::UnsupportedDatabaseVersion {
                     path: rejected_path,
                     found: 0,
-                    supported: 1,
+                    supported: 2,
                 }) if rejected_path == path
             ));
 
@@ -1813,6 +1802,26 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn queue_without_step_counts_requires_fresh_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(super::LIVE_DATABASE_FILE);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(include_str!("db/fixtures/state-v1.sql"))
+            .unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        drop(old);
+
+        assert!(matches!(
+            open_databases(dir.path()),
+            Err(Error::UnsupportedDatabaseVersion {
+                found: 1,
+                supported: 2,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1829,7 +1838,7 @@ pub mod tests {
 
             let path = dir.path().join(name);
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", 2).unwrap();
+            connection.pragma_update(None, "user_version", 3).unwrap();
             drop(connection);
 
             let originals = names.map(|name| fs::read(dir.path().join(name)).unwrap());
@@ -1840,8 +1849,8 @@ pub mod tests {
                 open_databases(dir.path()),
                 Err(Error::UnsupportedDatabaseVersion {
                     path: rejected_path,
-                    found: 2,
-                    supported: 1,
+                    found: 3,
+                    supported: 2,
                 }) if rejected_path == path
             ));
 
@@ -2752,6 +2761,42 @@ pub mod tests {
             .unwrap();
         assert_eq!(count, 0);
         assert!(db.pending_publish().unwrap().is_none());
+    }
+
+    #[test]
+    fn publication_splits_expensive_writes_even_after_restart() {
+        let dir = TempDir::new().unwrap();
+        let mut db = open_databases(dir.path()).unwrap();
+        db.live
+            .execute("CREATE TABLE items(value INTEGER)", [])
+            .unwrap();
+        let expensive = transaction(
+            "WITH RECURSIVE c(x) AS (
+                 SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 300000
+             ) INSERT INTO items SELECT sum(x) FROM c",
+        );
+
+        for _ in 0..2 {
+            db.commit_local_write(TxId::generate(), &expensive, MAX_INSCRIPTION_SIZE)
+                .unwrap();
+        }
+        drop(db);
+
+        let db = open_databases(dir.path()).unwrap();
+        let pending = db.pending_writes().unwrap();
+        assert!(pending.iter().all(|w| w.steps > super::MAX_SQL_STEPS / 2));
+        let first = pending[0].tx_id;
+        let publication = crate::publication::Publication::prepare(
+            pending,
+            PublicationConfig::default().max_transactions,
+            MAX_INSCRIPTION_SIZE,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(publication.writes.len(), 1);
+        assert_eq!(publication.writes[0].tx_id, first);
+        assert_eq!(db.pending_writes().unwrap().len(), 2);
     }
 
     #[test]

@@ -49,8 +49,8 @@ Maintenance branches can carry fixes for older supported node versions.
 
 ### SQL compatibility and state reset
 
-Logos SQL writes payload version 3 and uses local database schema version 1.
-Version 2 was used for both single writes and batches. The runtime rejects
+Logos SQL writes payload version 3 and uses local database schema version 2.
+Payload version 2 was used for both single writes and batches. The runtime rejects
 unsupported payloads individually and continues following the channel.
 
 Payload v3 uses bundled SQLite 3.54.1 and fixed execution limits. SQLite's
@@ -70,7 +70,34 @@ and use a compatible v2 release to read the old SQL data.
 schemas before initializing tables or cleaning up rebuild files. `control.db`
 records the directory's channel ID locally. Startup rejects a directory that
 belongs to another channel.
-Bump the local schema version when changing these tables incompatibly.
+
+Schema 2 stores the step count for each queued write and records which
+inscriptions had rejected writes. A replica with schema 1 needs a fresh
+directory to replay compatible v3 history. Bump the local schema version
+when changing these tables incompatibly.
+
+### SQL batch limits
+
+One v3 inscription can contain up to 6,000 writes. The publisher still
+defaults to 1,024. It measures each write as it commits locally and takes
+the longest queued prefix that fits the count and execution limits. The
+encoded size limit can shorten that prefix further.
+
+Replicas independently enforce a shared 10,000,000-step budget per inscription
+in each database. Every statement costs 1,000 steps plus the work charged by
+SQLite's progress callbacks. Failed writes consume budget too. These limits
+do not guarantee a maximum replay time, memory use or database size.
+
+Each database applies the inscription in one transaction. A savepoint
+isolates each write, including its deferred foreign key checks. A constraint
+violation normally rolls back just that write. If replay exceeds the shared
+budget or SQLite aborts the outer transaction, the replica rejects the
+entire inscription. Replay continues with the next inscription.
+
+The most recent 6,000 rejection records are kept in `control.db`. A separate
+marker in each affected database keeps a retry from reapplying rejected
+writes after the database has changed. A later finalized checkpoint allows
+those markers to be removed.
 
 ## Updating the node revision
 

@@ -19,9 +19,9 @@ const SQLITE_SOURCE_ID: &str =
     "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
 const SQLITE_COMPILE_OPTIONS: &str = include_str!("replay/payload-v3-sqlite-options.txt");
 
-// One allowance for all statements in an application transaction. Charge an
-// interval per statement as well as per progress callback so many short
-// statements still consume the budget.
+// One allowance per inscription, including failed writes. The publisher
+// measures each local transaction against the same limit and packs only
+// writes that fit. Each statement costs at least one progress interval.
 pub const MAX_SQL_STEPS: u64 = 10_000_000;
 pub const SQL_PROGRESS_INTERVAL: i32 = 1_000;
 
@@ -88,7 +88,7 @@ mod tests {
         MAX_SQL_BYTES, MAX_SQL_STEPS, PAYLOAD_VERSION, SQL_PROGRESS_INTERVAL,
         SQLITE_COMPILE_OPTIONS, SQLITE_SOURCE_ID, check_sqlite_build, validate_sqlite_build,
     };
-    use crate::Error;
+    use crate::{Error, protocol::MAX_BATCH_WRITES};
 
     #[test]
     fn bundled_sqlite_matches_the_supported_payload_version() {
@@ -102,11 +102,12 @@ mod tests {
         assert_eq!(
             (
                 PAYLOAD_VERSION,
+                MAX_BATCH_WRITES,
                 MAX_SQL_STEPS,
                 SQL_PROGRESS_INTERVAL,
                 MAX_SQL_BYTES
             ),
-            (3, 10_000_000, 1_000, 64 * 1024 * 1024),
+            (3, 6_000, 10_000_000, 1_000, 64 * 1024 * 1024),
             "Review replay compatibility before changing the execution limits",
         );
     }

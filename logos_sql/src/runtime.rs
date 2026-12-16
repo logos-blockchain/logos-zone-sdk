@@ -493,7 +493,7 @@ impl Runtime {
             .and_then(|()| self.db.pending_write_count());
 
         let delay = match result {
-            Ok(queued) if queued >= usize::from(self.max_batch_transactions.get()) => {
+            Ok(queued) if queued >= Publication::write_limit(self.max_batch_transactions) => {
                 Duration::ZERO
             }
             Ok(_) => BATCH_DELAY,

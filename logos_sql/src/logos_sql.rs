@@ -54,8 +54,9 @@ pub struct WriterConfig {
 /// Defaults to 1,024 transactions per inscription and 8,192 queued writes.
 #[derive(Clone, Copy, Debug)]
 pub struct PublicationConfig {
-    /// Maximum SQL transactions in one inscription. Byte limits can make a
-    /// batch smaller. Larger batches share publication fees across more writes.
+    /// Preferred maximum SQL transactions per inscription. The protocol caps
+    /// batches at 6,000 writes. Byte and step limits can reduce the count
+    /// further. Larger batches share publication fees across more writes.
     pub max_transactions: NonZeroU16,
     /// Maximum writes waiting for SDK publication. A full queue rejects new
     /// writes with [`Error::PublishPending`] before committing them locally.

@@ -115,3 +115,14 @@ pub enum Error {
     #[error("runtime task failed: {0}")]
     RuntimeJoin(#[from] tokio::task::JoinError),
 }
+
+impl Error {
+    /// Deterministic input errors can be skipped. Local failures must leave
+    /// the checkpoint behind so the runtime retries the same history.
+    pub(crate) const fn is_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidPayload(_) | Self::RejectedSql(_) | Self::ExecutionBudgetExceeded
+        )
+    }
+}
