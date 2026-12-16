@@ -31,7 +31,8 @@ pub struct LogosSqlConfig {
     pub channel_id: ChannelId,
     /// Base URL of the node HTTP API.
     pub node_url: Url,
-    /// Directory containing this participant's local databases.
+    /// Directory containing this participant's local databases for this
+    /// channel.
     pub state_dir: PathBuf,
     /// Signing and funding configuration. `None` follows the channel read-only.
     pub writer: Option<WriterConfig>,
@@ -105,10 +106,16 @@ impl LogosSql {
             .writer
             .as_ref()
             .map_or_else(PublicationConfig::default, |writer| writer.publication);
-        let db = Databases::open(&config.state_dir, publication.max_pending_writes)?;
+
+        let db = Databases::open(
+            &config.state_dir,
+            &config.channel_id,
+            publication.max_pending_writes,
+        )?;
         let lib_path = db.lib_path().to_owned();
         let live_path = db.live_path().to_owned();
         let checkpoint = db.load_checkpoint()?;
+
         let node = NodeHttpClient::new(CommonHttpClient::new(None), config.node_url);
 
         let read_only = config.writer.is_none();
@@ -339,7 +346,7 @@ mod tests {
 
     use super::{LogosSql, LogosSqlConfig};
     use crate::{
-        db::tests::{MAX_INSCRIPTION_SIZE, open_databases},
+        db::tests::{MAX_INSCRIPTION_SIZE, TEST_CHANNEL_ID, open_databases},
         error::Error,
         sql::TransactionBuilder,
     };
@@ -356,7 +363,7 @@ mod tests {
         drop(db);
 
         let result = LogosSql::start(LogosSqlConfig {
-            channel_id: [1; 32].into(),
+            channel_id: TEST_CHANNEL_ID.into(),
             writer: None,
             node_url: "http://127.0.0.1:1".parse().unwrap(),
             state_dir: directory.path().to_owned(),
