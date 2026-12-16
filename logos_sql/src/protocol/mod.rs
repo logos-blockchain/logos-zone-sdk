@@ -27,9 +27,9 @@ const PAYLOAD_HEADER_LEN: usize = PAYLOAD_MARKER.len() + size_of::<u16>() + 1;
 // the compressed payload must still fit the chain's smaller inscription limit.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-// The batch count uses a u16 prefix. Local batching preferences can be smaller;
-// encoded and decompressed byte limits still bound every inscription.
-pub const MAX_BATCH_WRITES: usize = u16::MAX as usize;
+// Bound per-write overhead separately from SQL steps and encoded bytes.
+// The collection length still uses a u16 prefix.
+pub const MAX_BATCH_WRITES: usize = 6_000;
 
 /// Stable identity of one application write.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, BinaryEncode, BinaryDecode)]
@@ -288,7 +288,7 @@ impl ChannelWrite {
     }
 }
 
-/// Ordered transactions sharing one publication, not one SQL transaction.
+/// Ordered writes published together and replayed with a savepoint per write.
 #[derive(Clone, Debug, PartialEq, BinaryEncode, BinaryDecode)]
 pub struct ChannelBatch {
     writes: NonEmptyBoundedVec<ChannelWrite, MAX_BATCH_WRITES>,
@@ -447,6 +447,35 @@ mod tests {
         payload.extend_from_slice(&write.encode_to_vec());
         payload.extend_from_slice(&write.encode_to_vec());
 
+        assert!(matches!(
+            super::ChannelBatch::decode(&payload),
+            Err(crate::Error::InvalidPayload(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_batches_are_rejected_on_both_sides_of_the_wire() {
+        let writes: Vec<_> = std::iter::repeat_with(|| ChannelWrite {
+            tx_id: TxId::generate(),
+            transaction: Transaction::new(vec![
+                Statement::new("SELECT 1".to_owned(), vec![]).unwrap(),
+            ])
+            .unwrap(),
+            captured_function_calls: CapturedFunctionCalls::empty(),
+        })
+        .take(super::MAX_BATCH_WRITES + 1)
+        .collect();
+
+        // Construct the old wire representation without the new encoder.
+        let mut payload = super::PAYLOAD_MARKER.to_vec();
+        payload.extend_from_slice(&super::PAYLOAD_VERSION.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&u16::try_from(writes.len()).unwrap().to_le_bytes());
+        for write in &writes {
+            write.encode_into(&mut payload);
+        }
+
+        assert!(super::ChannelBatch::new(writes).is_err());
         assert!(matches!(
             super::ChannelBatch::decode(&payload),
             Err(crate::Error::InvalidPayload(_))

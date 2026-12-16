@@ -1,7 +1,7 @@
 //! Inbound path for applying channel history to participant-local state.
 
 use lb_zone_sdk::{
-    node_types::ChannelId,
+    node_types::{ChannelId, Slot},
     sequencer::{
         ChannelUpdate, ChannelUpdateTx, Event, FinalizedOp, FinalizedTx, InscriptionInfo,
         SequencerCheckpoint, channel_inscriptions,
@@ -9,23 +9,12 @@ use lb_zone_sdk::{
 };
 
 use crate::{
-    db::{Databases, ObservedWrite, PendingPublish},
+    db::{ApplyTarget, Databases, ObservedWrite, PendingPublish},
     error::Error,
-    protocol::{self, ChannelBatch, ChannelWrite, TxId},
+    protocol::{self, ChannelBatch},
 };
 
 const TARGET: &str = lb_log_targets::logos_sql::APPLIER;
-
-/// Selects which replicated database receives a channel write.
-#[derive(Clone, Copy, Debug)]
-enum ApplyTarget {
-    /// Apply only to the current live state.
-    Live,
-    /// Apply only to finalized state.
-    Lib,
-    /// Apply to finalized and live state.
-    LibAndLive,
-}
 
 /// Why this event requires `LIVE.db` to be rebuilt.
 enum RebuildCause {
@@ -49,16 +38,6 @@ enum ApplicationPlan {
     /// Reconstruct live state because existing effects must be reordered or
     /// removed.
     Rebuild(RebuildCause),
-}
-
-impl ApplyTarget {
-    fn apply(self, db: &mut Databases, write: &ChannelWrite) -> Result<(), Error> {
-        match self {
-            Self::Live => db.apply_adopted_write(write),
-            Self::Lib => db.apply_finalized_write_to_lib(write),
-            Self::LibAndLive => db.apply_finalized_write(write),
-        }
-    }
 }
 
 /// Logos SQL inscriptions carried by one processed-block event.
@@ -131,12 +110,12 @@ fn process_blocks<'a>(
 
     match plan {
         ApplicationPlan::ApplyChanges => {
-            changes.apply(db)?;
+            changes.apply(db, checkpoint.lib_slot)?;
             db.persist_checkpoint(checkpoint)?;
             Ok(None)
         }
         ApplicationPlan::Rebuild(cause) => {
-            changes.prepare_rebuild(db, &cause)?;
+            changes.prepare_rebuild(db, &cause, checkpoint.lib_slot)?;
 
             // Conflict events already contain the complete surviving history.
             if let Some(history) = channel_update.canonical_chain() {
@@ -276,13 +255,11 @@ impl SqlChanges {
         for inscription in self.adopted.iter().chain(&self.finalized) {
             match ChannelBatch::decode(inscription.payload.as_ref()) {
                 Ok(batch) => {
-                    for write in batch.into_writes() {
-                        if !db.live_processed_write(inscription.this_msg, &write)? {
-                            return Ok(true);
-                        }
+                    if !db.live_processed_batch(inscription.this_msg, &batch.into_writes())? {
+                        return Ok(true);
                     }
                 }
-                Err(error) if is_rejected_write(&error) => {}
+                Err(error) if error.is_rejection() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -292,9 +269,15 @@ impl SqlChanges {
 
     /// Applies an event whose existing `LIVE.db` effects remain correctly
     /// ordered.
-    fn apply(&self, db: &mut Databases) -> Result<(), Error> {
-        Self::apply_inscriptions(db, &self.finalized, ApplyTarget::LibAndLive)?;
-        Self::apply_inscriptions(db, &self.adopted, ApplyTarget::Live)?;
+    fn apply(&self, db: &mut Databases, slot: Slot) -> Result<(), Error> {
+        for inscription in &self.finalized {
+            apply_inscription(db, inscription, ApplyTarget::LibAndLive(slot))?;
+        }
+
+        for inscription in &self.adopted {
+            apply_inscription(db, inscription, ApplyTarget::Live)?;
+        }
+
         self.update_write_statuses(db, &self.adopted)
     }
 
@@ -303,7 +286,12 @@ impl SqlChanges {
     ///
     /// Mark the rebuild before changing either database. Restart can then
     /// repeat it using the SDK's history, even if the next event is not a fork.
-    fn prepare_rebuild(&self, db: &mut Databases, cause: &RebuildCause) -> Result<(), Error> {
+    fn prepare_rebuild(
+        &self,
+        db: &mut Databases,
+        cause: &RebuildCause,
+        slot: Slot,
+    ) -> Result<(), Error> {
         db.require_rebuild()?;
 
         match cause {
@@ -315,7 +303,11 @@ impl SqlChanges {
             RebuildCause::ChannelFork | RebuildCause::Interrupted => {}
         }
 
-        Self::apply_inscriptions(db, &self.finalized, ApplyTarget::Lib)
+        for inscription in &self.finalized {
+            apply_inscription(db, inscription, ApplyTarget::Lib(slot))?;
+        }
+
+        Ok(())
     }
 
     fn finish_rebuild(
@@ -329,18 +321,6 @@ impl SqlChanges {
         self.update_write_statuses(db, &inscriptions)?;
         rebuild_live(db, &inscriptions)?;
         db.persist_rebuilt_checkpoint(checkpoint)
-    }
-
-    fn apply_inscriptions(
-        db: &mut Databases,
-        inscriptions: &[InscriptionInfo],
-        target: ApplyTarget,
-    ) -> Result<(), Error> {
-        for inscription in inscriptions {
-            apply_inscription(db, inscription, target)?;
-        }
-
-        Ok(())
     }
 
     /// Updates our writes' statuses without retaining foreign channel history.
@@ -371,7 +351,7 @@ impl SqlChanges {
             let batch = match ChannelBatch::decode(payload) {
                 Ok(batch) => batch,
                 Err(error) => {
-                    handle_write_error(db, inscription, None, error)?;
+                    db.reject_payload(inscription.this_msg, error)?;
                     continue;
                 }
             };
@@ -394,19 +374,7 @@ fn rebuild_live(db: &mut Databases, history: &[InscriptionInfo]) -> Result<(), E
     let mut rebuild = db.begin_live_rebuild()?;
 
     for inscription in history {
-        let batch = match ChannelBatch::decode(inscription.payload.as_ref()) {
-            Ok(write) => write,
-            Err(error) => {
-                handle_write_error(db, inscription, None, error)?;
-                continue;
-            }
-        };
-
-        for write in batch.into_writes() {
-            if let Err(error) = rebuild.apply_write(&write) {
-                handle_write_error(db, inscription, Some(write.tx_id), error)?;
-            }
-        }
+        apply_inscription(db, inscription, ApplyTarget::Rebuild(&mut rebuild))?;
     }
 
     db.finish_live_rebuild(rebuild)?;
@@ -423,74 +391,12 @@ fn rebuild_live(db: &mut Databases, history: &[InscriptionInfo]) -> Result<(), E
 fn apply_inscription(
     db: &mut Databases,
     inscription: &InscriptionInfo,
-    target: ApplyTarget,
+    target: ApplyTarget<'_>,
 ) -> Result<(), Error> {
-    let payload = inscription.payload.as_ref();
-
-    let batch = match ChannelBatch::decode(payload) {
-        Ok(batch) => batch,
-        Err(error) => return handle_write_error(db, inscription, None, error),
-    };
-
-    for write in batch.into_writes() {
-        if let Err(error) = target.apply(db, &write) {
-            handle_write_error(db, inscription, Some(write.tx_id), error)?;
-            continue;
-        }
-
-        tracing::debug!(
-            target: TARGET,
-            tx_id = ?write.tx_id,
-            statements = write.transaction.statements().len(),
-            ?target,
-            "channel write processed"
-        );
+    match ChannelBatch::decode(inscription.payload.as_ref()) {
+        Ok(batch) => db.apply_batch(inscription.this_msg, &batch.into_writes(), target),
+        Err(error) => db.reject_payload(inscription.this_msg, error),
     }
-
-    Ok(())
-}
-
-/// Records errors that every replica must reject and propagates local failures.
-///
-/// Propagated failures leave the checkpoint behind so the event is retried;
-/// recording an input rejection allows processing to continue consistently.
-fn handle_write_error(
-    db: &Databases,
-    inscription: &InscriptionInfo,
-    tx_id: Option<TxId>,
-    error: Error,
-) -> Result<(), Error> {
-    if is_rejected_write(&error) {
-        record_rejection(db, inscription, tx_id, &error)
-    } else {
-        Err(error)
-    }
-}
-
-fn record_rejection(
-    db: &Databases,
-    inscription: &InscriptionInfo,
-    tx_id: Option<TxId>,
-    error: &Error,
-) -> Result<(), Error> {
-    db.record_rejected_write(inscription.this_msg, tx_id, &error.to_string())?;
-
-    tracing::warn!(
-        target: TARGET,
-        this_msg = %inscription.this_msg,
-        ?tx_id,
-        %error,
-        "channel write rejected"
-    );
-
-    Ok(())
-}
-
-const fn is_rejected_write(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::InvalidPayload(_) | Error::RejectedSql(_) | Error::ExecutionBudgetExceeded
-    )
 }
 
 fn is_logos_sql_inscription(inscription: &InscriptionInfo) -> bool {
@@ -584,6 +490,45 @@ mod tests {
         );
         on_event(&mut db, &event, ChannelId::from(CHANNEL_ID)).unwrap();
         assert_eq!(item_count(db.lib_path()), 2);
+    }
+
+    #[test]
+    fn a_full_batch_of_rejections_allows_the_next_inscription_and_checkpoint() {
+        let dir = TempDir::new().unwrap();
+        let mut db = open_databases(dir.path()).unwrap();
+        let writes = std::iter::repeat_with(|| ChannelWrite {
+            tx_id: TxId::generate(),
+            transaction: transaction("INSERT INTO missing VALUES (1)", vec![]),
+            captured_function_calls: CapturedFunctionCalls::empty(),
+        })
+        .take(crate::protocol::MAX_BATCH_WRITES)
+        .collect();
+        let batch = ChannelBatch::new(writes)
+            .unwrap()
+            .encode(MAX_INSCRIPTION_SIZE)
+            .unwrap();
+        let next = encoded_write(&transaction("CREATE TABLE items(value INTEGER)", vec![]));
+        let event = blocks_processed(
+            checkpoint(2, 2),
+            vec![
+                ChannelUpdateTx::Inscription(inscription(&batch, 1)),
+                ChannelUpdateTx::Inscription(inscription(&next.payload, 2)),
+            ],
+            vec![],
+            vec![],
+        );
+
+        on_event(&mut db, &event, CHANNEL_ID.into()).unwrap();
+
+        assert_eq!(
+            db.rejected_write_count().unwrap(),
+            crate::protocol::MAX_BATCH_WRITES as i64
+        );
+        assert!(table_exists(db.live_path(), "items"));
+        assert_eq!(
+            db.load_checkpoint().unwrap().unwrap().lib_slot,
+            Slot::from(2)
+        );
     }
 
     #[test]

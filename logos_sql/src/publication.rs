@@ -7,7 +7,8 @@ use lb_binary_codec::canonical::BinaryEncode as _;
 use crate::{
     db::PendingPublish,
     error::Error,
-    protocol::{ChannelBatch, ChannelWrite, MAX_BODY_BYTES},
+    protocol::{ChannelBatch, ChannelWrite, MAX_BATCH_WRITES, MAX_BODY_BYTES},
+    replay::MAX_SQL_STEPS,
 };
 
 /// The exact queue prefix owned by one SDK publication and checkpoint.
@@ -17,6 +18,10 @@ pub struct Publication {
 }
 
 impl Publication {
+    pub fn write_limit(configured: NonZeroU16) -> usize {
+        NonZeroUsize::from(configured).get().min(MAX_BATCH_WRITES)
+    }
+
     pub fn prepare(
         mut pending: Vec<PendingPublish>,
         max_transactions: NonZeroU16,
@@ -29,10 +34,19 @@ impl Publication {
         let mut writes = Vec::new();
         let mut body_len = size_of::<u16>();
 
-        for queued in pending
-            .iter()
-            .take(NonZeroUsize::from(max_transactions).get())
-        {
+        let mut remaining_steps = MAX_SQL_STEPS;
+        let limit = Self::write_limit(max_transactions);
+
+        for queued in pending.iter().take(limit) {
+            if queued.steps == 0 || queued.steps > MAX_SQL_STEPS {
+                return Err(Error::InvalidLocalState("invalid queued SQL step count"));
+            }
+
+            if queued.steps > remaining_steps {
+                break;
+            }
+            remaining_steps -= queued.steps;
+
             let write = ChannelWrite::decode(&queued.payload)
                 .map_err(|_| Error::InvalidLocalState("queued write cannot be decoded"))?;
 
@@ -130,6 +144,7 @@ mod tests {
         PendingPublish {
             tx_id: write.tx_id,
             payload: write.payload,
+            steps: 1_000,
         }
     }
 
@@ -180,6 +195,21 @@ mod tests {
             expected
         );
         assert_eq!(publication.writes.len(), 1024);
+    }
+
+    #[test]
+    fn the_protocol_caps_a_larger_publisher_setting() {
+        let limit = crate::protocol::MAX_BATCH_WRITES;
+        let pending = std::iter::repeat_with(|| queued_write(Value::Integer(1)))
+            .take(limit + 1)
+            .collect();
+
+        let batch = Publication::prepare(pending, std::num::NonZeroU16::MAX, MAX_INSCRIPTION_SIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.writes.len(), limit);
+        let decoded = ChannelBatch::decode(&batch.payload).unwrap();
+        assert_eq!(decoded.into_writes().len(), limit);
     }
 
     #[test]
