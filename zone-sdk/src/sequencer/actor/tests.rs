@@ -598,8 +598,7 @@ fn era_1_from_slot_1000() -> BTreeMap<u32, lb_common_http_client::EraTiming> {
     )])
 }
 
-/// A genesis that puts the clock's current slot at `slot`, with the mock's
-/// default one-second slots.
+/// A genesis that puts the clock's current slot at `slot`.
 fn genesis_with_clock_at(slot: i64) -> time::UtcDateTime {
     time::UtcDateTime::now() - time::Duration::seconds(slot)
 }
@@ -863,9 +862,8 @@ async fn an_era_with_the_same_limits_sheds_nothing() {
     assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
 }
 
-/// The era changes between the fetch of the limits and the first block,
-/// still of the previous era: the block is judged by the clock's era, the
-/// one a pending entry lands in.
+/// The era changes between the limits fetch and a first block still of the
+/// previous era: the block is judged by the clock's era.
 #[tokio::test]
 async fn a_looser_era_begun_before_the_first_block_keeps_an_entry_over_the_old_limit() {
     let (mut sequencer, _tx_hashes) = restored_with_pending(
@@ -892,9 +890,8 @@ async fn a_looser_era_begun_before_the_first_block_keeps_an_entry_over_the_old_l
     assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
 }
 
-/// Held limits of a newer era than a block's are kept: the node already
-/// mines under them, whether the block lagged behind the clock or a reorg
-/// returned to the previous era.
+/// Held limits of a newer era than the block's are kept, whether the block
+/// lagged behind the clock or a reorg returned to the previous era.
 #[tokio::test]
 async fn limits_of_a_newer_era_are_kept_for_a_block_of_the_previous_one() {
     let (mut sequencer, _tx_hashes) = restored_with_pending(
