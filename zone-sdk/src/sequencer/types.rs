@@ -523,6 +523,10 @@ pub enum Error {
     /// fails against its key). Not recoverable by retrying.
     #[error("bundle signatures rejected: {0}")]
     InvalidMultiSig(String),
+    /// The tx breaks the limits of the node's current era: its size, or the
+    /// data of one of its ops. Not recoverable by retrying as is.
+    #[error("transaction breaks the era's limits")]
+    OverLimits,
 }
 
 /// Events emitted by the sequencer.

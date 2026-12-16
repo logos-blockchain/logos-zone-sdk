@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use lb_binary_codec::canonical::BinaryEncode as _;
 use lb_common_http_client::Slot;
 use lb_core::{
     header::HeaderId,
@@ -17,6 +18,7 @@ use lb_core::{
         transactions::{MantleTxBuilder, hash::TxHash, states::Unverified},
     },
 };
+use lb_http_api_common::bodies::mantle::LimitsResponseBody;
 use lb_key_management_system_service::keys::UnverifiedEd25519PublicKey;
 
 /// The Ed25519 author of a tx's channel inscription op, if it carries one — the
@@ -61,7 +63,7 @@ pub struct ChannelUpdateInfo {
 /// `first_parent`/`last_msg` anchor the tx in the message lineage via its
 /// inscriptions; `config_parent`/`last_config` anchor it in the config
 /// lineage via its configs. A tx anchored in neither is always mineable and
-/// never shed.
+/// shed only when it breaks the era's limits.
 #[derive(Debug, Clone)]
 struct PendingOtherTx {
     signed_tx: SharedTx,
@@ -238,6 +240,58 @@ pub struct BlockShed {
     pub config_shed: bool,
     /// The entries removed for age, for the caller's log.
     pub expired: HashSet<TxHash>,
+    /// The entries removed for breaking the era's limits, for the caller's
+    /// log.
+    pub unlandable: HashSet<TxHash>,
+}
+
+/// The limits of the era a tip is in, which a tx must fit to land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxLimits {
+    /// The most bytes a tx may take.
+    pub max_tx_size: u32,
+    /// The most bytes of data an op may carry: an inscription, or a deposit's
+    /// metadata.
+    pub max_op_data_size: u32,
+}
+
+impl TxLimits {
+    /// Limits nothing breaks.
+    #[cfg(test)]
+    pub const UNBOUNDED: Self = Self {
+        max_tx_size: u32::MAX,
+        max_op_data_size: u32::MAX,
+    };
+
+    /// Whether `tx` fits: its size, and the data of each of its ops.
+    #[must_use]
+    pub fn fits(self, tx: &SignedOps<Unverified, StandardMode>) -> bool {
+        within(tx.encoded_length(), self.max_tx_size) && self.fits_ops(tx.op_refs_iter())
+    }
+
+    /// Whether the data of each of `ops` fits.
+    #[must_use]
+    pub fn fits_ops<'a>(self, ops: impl IntoIterator<Item = OpRef<'a>>) -> bool {
+        ops.into_iter().all(|op| match op {
+            OpRef::ChannelInscribe(op) => within(op.inscription.len(), self.max_op_data_size),
+            OpRef::ChannelDeposit(op) => within(op.metadata.len(), self.max_op_data_size),
+            _ => true,
+        })
+    }
+}
+
+/// Whether `len` bytes are within `limit`.
+fn within(len: usize, limit: u32) -> bool {
+    u32::try_from(len).is_ok_and(|len| len <= limit)
+}
+
+impl From<&LimitsResponseBody> for TxLimits {
+    fn from(limits: &LimitsResponseBody) -> Self {
+        Self {
+            max_tx_size: limits.max_transactions_size,
+            max_op_data_size: limits.max_op_data_size,
+        }
+    }
 }
 
 /// A pending entry a shed removed. A shed returns these in chain order: a
@@ -667,11 +721,32 @@ impl TxState {
             .collect()
     }
 
+    /// What is not mined on `tip`'s branch and breaks `limits`: no rebuild
+    /// changes a tx's ops, so such an entry can never land. Shed with
+    /// everything chained on it.
+    fn unlandable_entries(&self, tip: HeaderId, limits: TxLimits) -> HashSet<TxHash> {
+        // An unprocessed tip has no safe set: everything would read as unmined.
+        if !self.blocks.has_block(&tip) {
+            return HashSet::new();
+        }
+        let safe = self.blocks.safe_at(tip);
+        let own = self.pending.iter().map(|(hash, p)| (hash, &p.signed_tx));
+        let other = self
+            .pending_other
+            .iter()
+            .map(|(hash, e)| (hash, &e.signed_tx));
+        own.chain(other)
+            .filter(|(hash, tx)| !safe.contains(hash) && !limits.fits(tx))
+            .map(|(hash, _)| *hash)
+            .collect()
+    }
+
     /// Shed in one walk what this block leaves without a way to land: on a
     /// lineage change, bundles whose inputs are gone; on a config tip move,
     /// the not-yet-mined tail; always, entries off the branch, configs off
-    /// the config lineage and entries past the expiry window. One walk keeps
-    /// a parent before its children whichever rule selected each.
+    /// the config lineage, entries past the expiry window and entries that
+    /// break the era's limits. One walk keeps a parent before its children
+    /// whichever rule selected each.
     pub fn shed_block(
         &mut self,
         tip: HeaderId,
@@ -679,6 +754,7 @@ impl TxState {
         lineage_changed: bool,
         lib_slot: Slot,
         window: u64,
+        limits: TxLimits,
     ) -> BlockShed {
         let mut eligible: HashSet<TxHash> = HashSet::new();
         // On a bare un-mine a deposit usually re-lands; a bundle whose inputs
@@ -697,11 +773,14 @@ impl TxState {
         eligible.extend(config_tail);
         let expired = self.expired_entries(tip, lib_slot, window, channel_id);
         eligible.extend(expired.iter().copied());
+        let unlandable = self.unlandable_entries(tip, limits);
+        eligible.extend(unlandable.iter().copied());
         self.displace(eligible);
         BlockShed {
             displaced: std::mem::take(&mut self.displaced),
             config_shed,
             expired,
+            unlandable,
         }
     }
 
@@ -2121,7 +2200,8 @@ mod tests {
             Vec::new(),
             vec![],
         );
-        let settled = state.shed_block(b2, channel_id, false, Slot::from(1), 3);
+        let settled =
+            state.shed_block(b2, channel_id, false, Slot::from(1), 3, TxLimits::UNBOUNDED);
         assert!(settled.displaced.is_empty());
 
         let (parent, parent_msg) = submit_own(&mut state, MsgId::root(), 1);
@@ -2132,7 +2212,14 @@ mod tests {
         state.submit_other(child, channel_id).unwrap();
         state.stamp_funding(&child_hash, Slot::from(9), None);
 
-        let shed = state.shed_block(b2, channel_id, false, Slot::from(10), 3);
+        let shed = state.shed_block(
+            b2,
+            channel_id,
+            false,
+            Slot::from(10),
+            3,
+            TxLimits::UNBOUNDED,
+        );
 
         assert_eq!(
             shed.displaced
@@ -2195,7 +2282,7 @@ mod tests {
                 .is_none(),
             "the same messages, under another hash"
         );
-        let shed = state.shed_block(b2, channel_id, true, Slot::from(1), 30);
+        let shed = state.shed_block(b2, channel_id, true, Slot::from(1), 30, TxLimits::UNBOUNDED);
         assert_eq!(
             shed.displaced
                 .iter()
@@ -2438,7 +2525,14 @@ mod tests {
     /// The block's shed pass after a lineage change, expiry off.
     fn shed_lineage(state: &mut TxState, tip: HeaderId) -> Vec<Displaced> {
         state
-            .shed_block(tip, ChannelId::from([0u8; 32]), true, Slot::genesis(), 0)
+            .shed_block(
+                tip,
+                ChannelId::from([0u8; 32]),
+                true,
+                Slot::genesis(),
+                0,
+                TxLimits::UNBOUNDED,
+            )
             .displaced
     }
 
@@ -2446,7 +2540,14 @@ mod tests {
     /// config rules alone.
     fn shed_configs(state: &mut TxState, tip: HeaderId) -> Vec<Displaced> {
         state
-            .shed_block(tip, ChannelId::from([0u8; 32]), false, Slot::genesis(), 0)
+            .shed_block(
+                tip,
+                ChannelId::from([0u8; 32]),
+                false,
+                Slot::genesis(),
+                0,
+                TxLimits::UNBOUNDED,
+            )
             .displaced
     }
 
@@ -2459,8 +2560,28 @@ mod tests {
         window: u64,
     ) -> Vec<Displaced> {
         state
-            .shed_block(tip, ChannelId::from([0u8; 32]), false, lib_slot, window)
+            .shed_block(
+                tip,
+                ChannelId::from([0u8; 32]),
+                false,
+                lib_slot,
+                window,
+                TxLimits::UNBOUNDED,
+            )
             .displaced
+    }
+
+    /// The block's shed pass without a lineage change, expiry off, under
+    /// `limits`.
+    fn shed_unlandable(state: &mut TxState, tip: HeaderId, limits: TxLimits) -> BlockShed {
+        state.shed_block(
+            tip,
+            ChannelId::from([0u8; 32]),
+            false,
+            Slot::genesis(),
+            0,
+            limits,
+        )
     }
 
     fn submit_own(state: &mut TxState, parent: MsgId, data: u8) -> (TxHash, MsgId) {
@@ -2471,6 +2592,161 @@ mod tests {
             .submit_inscription(tx, parent, msg, Inscription::new_unchecked(vec![data]))
             .unwrap();
         (hash, msg)
+    }
+
+    /// An own pending inscription on `parent` carrying `payload`: its hash
+    /// and message id.
+    fn submit_own_payload(state: &mut TxState, parent: MsgId, payload: &[u8]) -> (TxHash, MsgId) {
+        let tx = SignedOps::from_ops_with_sample_proofs(Ops::new(
+            FORK_DIGEST,
+            [Op::ChannelInscribe(InscriptionOp {
+                channel_id: [0u8; 32].into(),
+                inscription: Inscription::new_unchecked(payload.to_vec()),
+                parent,
+                signer: UnverifiedEd25519PublicKey::from_bytes(&[0u8; 32]).unwrap(),
+            })],
+        ));
+        let hash = tx.hash();
+        let msg = dummy_tx_msg(&tx);
+        state
+            .submit_inscription(
+                tx,
+                parent,
+                msg,
+                Inscription::new_unchecked(payload.to_vec()),
+            )
+            .unwrap();
+        (hash, msg)
+    }
+
+    /// An entry whose inscription exceeds the era's op data limit can never
+    /// land, pre-fund or not: it is shed with everything chained on it, and
+    /// the entries ahead of it stay.
+    #[test]
+    fn an_entry_over_the_op_data_limit_is_shed_with_its_chain() {
+        let genesis = header_id(0);
+        let tip = header_id(1);
+        let mut state = TxState::new(genesis, MsgId::root());
+        state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        let (head, head_msg) = submit_own_payload(&mut state, MsgId::root(), b"ok");
+        let (over, over_msg) = submit_own_payload(&mut state, head_msg, b"too long");
+        state.stamp_funding(&over, Slot::from(1), Some(MantleTxBuilder::new()));
+        let (child, _) = submit_own_payload(&mut state, over_msg, b"ok");
+        let limits = TxLimits {
+            max_op_data_size: 2,
+            ..TxLimits::UNBOUNDED
+        };
+
+        let shed = shed_unlandable(&mut state, tip, limits);
+
+        assert_eq!(
+            shed.displaced
+                .iter()
+                .map(Displaced::tx_hash)
+                .collect::<Vec<_>>(),
+            vec![over, child],
+            "the offender, then what is chained on it"
+        );
+        assert_eq!(shed.unlandable, HashSet::from([over]));
+        assert!(state.is_tracked(&head));
+        assert_eq!(state.publish_parent(tip), head_msg);
+    }
+
+    /// A tx over the era's size limit is shed, whatever its ops carry.
+    #[test]
+    fn an_entry_over_the_tx_size_limit_is_shed() {
+        let genesis = header_id(0);
+        let tip = header_id(1);
+        let mut state = TxState::new(genesis, MsgId::root());
+        state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        let (hash, _) = submit_own(&mut state, MsgId::root(), 1);
+        let size = u32::try_from(state.pending[&hash].signed_tx.encoded_length()).unwrap();
+        let at_most = |max_tx_size| TxLimits {
+            max_tx_size,
+            ..TxLimits::UNBOUNDED
+        };
+
+        assert!(
+            shed_unlandable(&mut state, tip, at_most(size))
+                .displaced
+                .is_empty(),
+            "fits exactly"
+        );
+        let shed = shed_unlandable(&mut state, tip, at_most(size - 1));
+        assert_eq!(shed.unlandable, HashSet::from([hash]));
+        assert!(!state.is_tracked(&hash));
+    }
+
+    /// An opaque tx is judged by its ops too: a deposit whose metadata
+    /// exceeds the op data limit makes it unlandable.
+    #[test]
+    fn an_opaque_tx_with_oversized_deposit_metadata_is_shed() {
+        use lb_core::mantle::{
+            ledger::BoundedInputs,
+            ops::channel::deposit::{DepositOp, Metadata},
+        };
+        use lb_groth16::Fr;
+        let genesis = header_id(0);
+        let tip = header_id(1);
+        let channel_id = ChannelId::from([0u8; 32]);
+        let mut state = TxState::new(genesis, MsgId::root());
+        state.process_block(tip, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        let tx = SignedOps::from_ops_with_sample_proofs(Ops::new(
+            FORK_DIGEST,
+            [
+                Op::ChannelInscribe(InscriptionOp {
+                    channel_id,
+                    inscription: Inscription::new_unchecked(vec![1]),
+                    parent: MsgId::root(),
+                    signer: UnverifiedEd25519PublicKey::from_bytes(&[0u8; 32]).unwrap(),
+                }),
+                Op::ChannelDeposit(DepositOp {
+                    channel_id,
+                    inputs: BoundedInputs::from(NoteId::from(Fr::from(4u64))).into(),
+                    metadata: Metadata::new_unchecked(b"metadata".to_vec()),
+                }),
+            ],
+        ));
+        let hash = tx.hash();
+        state.submit_other(tx, channel_id).unwrap();
+        let limits = TxLimits {
+            max_op_data_size: 4,
+            ..TxLimits::UNBOUNDED
+        };
+
+        let shed = shed_unlandable(&mut state, tip, limits);
+
+        assert_eq!(shed.unlandable, HashSet::from([hash]));
+        assert!(!state.is_tracked(&hash));
+    }
+
+    /// An entry mined on the branch landed under its era's limits: it is
+    /// kept whatever the limits are now, and judged again only where it is
+    /// not mined.
+    #[test]
+    fn a_mined_entry_over_the_limit_is_kept() {
+        let genesis = header_id(0);
+        let a1 = header_id(1);
+        let b1 = header_id(2);
+        let mut state = TxState::new(genesis, MsgId::root());
+        let (hash, _) = submit_own_payload(&mut state, MsgId::root(), b"too long");
+        state.process_block(a1, genesis, genesis, vec![hash], vec![], Vec::new(), vec![]);
+        state.process_block(b1, genesis, genesis, vec![], vec![], Vec::new(), vec![]);
+        let limits = TxLimits {
+            max_op_data_size: 2,
+            ..TxLimits::UNBOUNDED
+        };
+
+        assert!(
+            shed_unlandable(&mut state, a1, limits).displaced.is_empty(),
+            "mined on this branch"
+        );
+        let shed = shed_unlandable(&mut state, b1, limits);
+        assert_eq!(
+            shed.unlandable,
+            HashSet::from([hash]),
+            "not mined on this branch"
+        );
     }
 
     /// Observing a tracked tx keeps the entry but adopts the observed bytes:

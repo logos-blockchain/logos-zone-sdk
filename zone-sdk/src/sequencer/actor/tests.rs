@@ -1,4 +1,8 @@
-use std::{collections::HashSet, num::NonZero, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZero,
+    sync::{Arc, Mutex},
+};
 
 use lb_core::{
     header::HeaderId,
@@ -20,6 +24,7 @@ use lb_core::{
         transactions::{OpProofs, Ops, TxList, states::Unverified},
     },
 };
+use lb_http_api_common::bodies::mantle::LimitsResponseBody;
 use lb_key_management_system_service::keys::{Ed25519Key, ZkKey};
 use num_bigint::BigUint;
 use rand::{RngCore as _, thread_rng};
@@ -37,7 +42,8 @@ use super::{
 };
 use crate::test_support::{
     FORK_DIGEST, MockNode, StreamEnd, StreamScript, api_block, funding_config, header_id,
-    inscribe_op, live_event, scripts, single_key_channel_state, unverified_tx_with_ops,
+    inscribe_op, live_event, scripts, single_key_channel_state, unbounded_limits,
+    unverified_tx_with_ops,
 };
 
 #[must_use]
@@ -506,6 +512,436 @@ async fn stale_publish_is_refunded() {
         checkpoint.funding[0].funded_at,
         Slot::from(8),
         "the checkpoint was republished after the re-fund"
+    );
+}
+
+/// A sequencer restored over `node` with own pending inscriptions of
+/// `payloads`, chained in order from the root. Returns their tx hashes.
+fn restored_with_pending(
+    node: MockNode,
+    payloads: &[&str],
+) -> (ZoneSequencer<MockNode>, Vec<TxHash>) {
+    let channel_id = ChannelId::from([0; 32]);
+    let mut parent = MsgId::root();
+    let pending_txs: Vec<_> = payloads
+        .iter()
+        .map(|payload| {
+            let op = inscribe_op(channel_id, parent, payload.as_bytes());
+            parent = op.id();
+            let tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(op)]);
+            (tx.hash(), tx)
+        })
+        .collect();
+    let tx_hashes = pending_txs.iter().map(|(hash, _)| *hash).collect();
+    let checkpoint = SequencerCheckpoint {
+        last_msg_id: parent,
+        pending_txs,
+        lib: header_id(0),
+        lib_slot: Slot::genesis(),
+        channel_notes: Vec::new(),
+        finalized_config: MsgId::root(),
+        funding: Vec::new(),
+    };
+    let config = SequencerConfig {
+        reconnect_delay: std::time::Duration::from_millis(20),
+        ..SequencerConfig::new(funding_config())
+    };
+    let sequencer = ZoneSequencer::init_with_config(
+        channel_id,
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        config,
+        Some(checkpoint),
+    );
+    (sequencer, tx_hashes)
+}
+
+/// A sequencer restored over `node` with one pending inscription too long
+/// for a 4-byte op data limit. Returns it with the pending tx's hash.
+fn restored_with_long_pending(node: MockNode) -> (ZoneSequencer<MockNode>, TxHash) {
+    let (sequencer, tx_hashes) = restored_with_pending(node, &["too long"]);
+    (sequencer, tx_hashes[0])
+}
+
+/// A `limits()` answer with a 4-byte op data limit, of the era of `slot`.
+fn tight_limits_at(slot: u64) -> LimitsResponseBody {
+    LimitsResponseBody {
+        slot,
+        max_op_data_size: 4,
+        ..unbounded_limits()
+    }
+}
+
+/// The mock's `limits()` answers, one per call, the last repeated.
+fn limits_queue<const N: usize>(
+    answers: [LimitsResponseBody; N],
+) -> Arc<Mutex<VecDeque<Result<LimitsResponseBody, ()>>>> {
+    limits_answers(answers.map(Ok))
+}
+
+/// The mock's `limits()` answers, one per call, `Err` a failed call; the
+/// last is repeated.
+fn limits_answers<const N: usize>(
+    answers: [Result<LimitsResponseBody, ()>; N],
+) -> Arc<Mutex<VecDeque<Result<LimitsResponseBody, ()>>>> {
+    Arc::new(Mutex::new(VecDeque::from(answers)))
+}
+
+/// A second era from epoch 1, slot 1000, with the mock's default timing.
+fn era_1_from_slot_1000() -> BTreeMap<u32, lb_common_http_client::EraTiming> {
+    BTreeMap::from([(
+        1,
+        lb_common_http_client::EraTiming {
+            slot_duration: std::time::Duration::from_secs(1),
+            slots_per_epoch: NonZero::new(1_000).unwrap(),
+        },
+    )])
+}
+
+/// A genesis that puts the clock's current slot at `slot`.
+fn genesis_with_clock_at(slot: i64) -> time::UtcDateTime {
+    time::UtcDateTime::now() - time::Duration::seconds(slot)
+}
+
+/// One live stream per connection, of empty blocks, one per `(id, slot)`,
+/// each on the block before it by id; every stream stays open after them.
+fn live_streams(connections: &[&[(u8, u64)]]) -> Arc<Mutex<VecDeque<StreamScript>>> {
+    scripts(
+        connections
+            .iter()
+            .map(|blocks| StreamScript {
+                events: blocks
+                    .iter()
+                    .map(|&(id, slot)| live_event(&api_block(id, id - 1, slot, Vec::new())))
+                    .collect(),
+                then: StreamEnd::Hang,
+            })
+            .collect(),
+    )
+}
+
+/// One live stream of empty blocks, one per `(id, slot)`, that stays open
+/// after them.
+fn live_blocks(blocks: &[(u8, u64)]) -> Arc<Mutex<VecDeque<StreamScript>>> {
+    live_streams(&[blocks])
+}
+
+/// The hashes each of the next `count` live channel updates orphans, within
+/// five seconds.
+async fn orphaned_per_block(
+    sequencer: &mut ZoneSequencer<MockNode>,
+    count: usize,
+) -> Vec<Vec<TxHash>> {
+    let collect = async {
+        let mut per_block = Vec::new();
+        while per_block.len() < count {
+            if let Event::BlocksProcessed { channel_update, .. } = sequencer.next_event().await {
+                per_block.push(match channel_update {
+                    ChannelUpdate::Extension { .. } => Vec::new(),
+                    ChannelUpdate::Conflict { orphaned, .. } => {
+                        orphaned.iter().map(ChannelUpdateTx::tx_hash).collect()
+                    }
+                });
+            }
+        }
+        per_block
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), collect)
+        .await
+        .expect("the blocks are processed")
+}
+
+/// The limits are fetched at startup: a restored pending tx that breaks
+/// them is orphaned on the first block.
+#[tokio::test]
+async fn a_restored_entry_over_the_limits_is_orphaned_on_the_first_block() {
+    let (mut sequencer, tx_hash) = restored_with_long_pending(MockNode {
+        limits: limits_queue([tight_limits_at(0)]),
+        ..MockNode::default()
+    });
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 1).await,
+        vec![vec![tx_hash]]
+    );
+}
+
+/// A sequencer on a fresh channel of `node`, once ready.
+async fn ready_on(node: MockNode) -> ZoneSequencer<MockNode> {
+    let mut sequencer = ZoneSequencer::init(
+        ChannelId::from([0; 32]),
+        Ed25519Key::from_bytes(&[0; 32]),
+        node,
+        funding_config(),
+        None,
+    );
+    while !matches!(sequencer.next_event().await, Event::Ready) {}
+    sequencer
+}
+
+/// An inscription over the era's op data limit is refused before it is
+/// funded; one within the limit is queued.
+#[tokio::test]
+async fn publish_refuses_an_inscription_over_the_op_data_limit() {
+    let (mut node, _posted_txs) = MockNode::with_posted_channel();
+    node.limits = limits_queue([tight_limits_at(0)]);
+    let (funding_requests, mut funded) = mpsc::channel(1);
+    node.funding_priority_fees = Some(funding_requests);
+    let mut sequencer = ready_on(node).await;
+
+    let refused = sequencer
+        .handle()
+        .publish(Inscription::new_unchecked(b"five!".to_vec()))
+        .await;
+    assert!(matches!(refused, Err(Error::OverLimits)), "got {refused:?}");
+    assert!(
+        funded.try_recv().is_err(),
+        "the refused inscription was funded"
+    );
+
+    sequencer
+        .handle()
+        .publish(Inscription::new_unchecked(b"four".to_vec()))
+        .await
+        .expect("an inscription within the limit is queued");
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 1);
+}
+
+/// A caller's tx over the era's tx size limit is refused at submit.
+#[tokio::test]
+async fn submit_signed_tx_refuses_a_tx_over_the_size_limit() {
+    let (mut node, _posted_txs) = MockNode::with_posted_channel();
+    node.limits = limits_queue([LimitsResponseBody {
+        max_transactions_size: 1,
+        ..unbounded_limits()
+    }]);
+    let mut sequencer = ready_on(node).await;
+
+    let (tx, msg_id, inscription_sig) = sequencer
+        .handle()
+        .prepare_tx(
+            Ops::new(FORK_DIGEST, TxList::new_unchecked(Vec::new())),
+            Inscription::new_unchecked(b"a".to_vec()),
+        )
+        .unwrap();
+    let signed_tx =
+        SignedOps::from_parts(tx, OpProofs::from([OpProof::Ed25519Sig(inscription_sig)]))
+            .expect("a valid inscription-only tx");
+
+    let refused = sequencer.handle().submit_signed_tx(signed_tx, msg_id);
+    assert!(matches!(refused, Err(Error::OverLimits)), "got {refused:?}");
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 0);
+}
+
+/// The limits are fetched again on the first block of another era and not
+/// before: a pending entry that breaks the new era's limits is orphaned on
+/// that block with the entries chained on it; one within them stays.
+#[tokio::test]
+async fn limits_are_fetched_again_on_the_first_block_of_a_new_era() {
+    let (mut sequencer, tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([unbounded_limits(), tight_limits_at(1_001)]),
+            scripts: live_blocks(&[(1, 1), (2, 2), (3, 1_001)]),
+            ..MockNode::default()
+        },
+        &["four", "too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 3).await,
+        vec![Vec::new(), Vec::new(), tx_hashes[1..].to_vec()],
+        "kept through era 0; the long entry and its child orphaned on the first block of era 1"
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 1);
+}
+
+/// A failed fetch of a new era's limits is an unreachable node: the block is
+/// not judged by the held limits. The stream is dropped and the reconnect
+/// fetches the limits before the block is processed again.
+#[tokio::test]
+async fn a_failed_limits_fetch_on_a_new_era_reconnects_before_judging() {
+    let (mut sequencer, tx_hash) = restored_with_long_pending(MockNode {
+        genesis_time: genesis_with_clock_at(500),
+        later_eras: era_1_from_slot_1000(),
+        limits: limits_answers([Ok(unbounded_limits()), Err(()), Ok(tight_limits_at(1_001))]),
+        scripts: live_streams(&[&[(1, 1), (2, 1_001), (3, 1_002)], &[(2, 1_001), (3, 1_002)]]),
+        ..MockNode::default()
+    });
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 3).await,
+        vec![Vec::new(), vec![tx_hash], Vec::new()],
+        "orphaned on the first block of era 1, once its limits are fetched"
+    );
+}
+
+/// A looser era keeps a restored entry over the previous era's limit, never
+/// judged under it, with the entry chained on it: the first block of the new
+/// era is judged by the new era's limits.
+#[tokio::test]
+async fn a_looser_era_keeps_an_entry_over_the_old_limit() {
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([
+                tight_limits_at(0),
+                LimitsResponseBody {
+                    slot: 1_001,
+                    ..unbounded_limits()
+                },
+            ]),
+            scripts: live_blocks(&[(1, 1_001), (2, 1_002)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// The same, while the fetch of the new era's limits fails: the entry is not
+/// judged by the previous era's limits meanwhile.
+#[tokio::test]
+async fn a_looser_era_keeps_an_entry_over_the_old_limit_while_its_fetch_fails() {
+    let blocks: &[(u8, u64)] = &[(1, 1_001), (2, 1_002)];
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_answers([
+                Ok(tight_limits_at(0)),
+                Err(()),
+                Ok(LimitsResponseBody {
+                    slot: 1_001,
+                    ..unbounded_limits()
+                }),
+            ]),
+            scripts: live_streams(&[blocks, blocks]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// An era with the same limits sheds nothing.
+#[tokio::test]
+async fn an_era_with_the_same_limits_sheds_nothing() {
+    let eight_bytes = |slot| LimitsResponseBody {
+        slot,
+        max_op_data_size: 8,
+        ..unbounded_limits()
+    };
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([eight_bytes(0), eight_bytes(1_001)]),
+            scripts: live_blocks(&[(1, 1), (2, 1_001), (3, 1_002)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 3).await,
+        vec![Vec::new(); 3]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// The era changes between the limits fetch and a first block still of the
+/// previous era: the block is judged by the clock's era.
+#[tokio::test]
+async fn a_looser_era_begun_before_the_first_block_keeps_an_entry_over_the_old_limit() {
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(1_500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([
+                tight_limits_at(0),
+                LimitsResponseBody {
+                    slot: 1_500,
+                    ..unbounded_limits()
+                },
+            ]),
+            scripts: live_blocks(&[(1, 999), (2, 1_001)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// Held limits of a newer era than the block's are kept, whether the block
+/// lagged behind the clock or a reorg returned to the previous era.
+#[tokio::test]
+async fn limits_of_a_newer_era_are_kept_for_a_block_of_the_previous_one() {
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(1_500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([
+                LimitsResponseBody {
+                    slot: 1_500,
+                    ..unbounded_limits()
+                },
+                tight_limits_at(1_500),
+            ]),
+            scripts: live_blocks(&[(1, 999), (2, 1_001)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2],
+        "no second fetch: the tight limits are never taken"
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// The limits are fetched again on a reconnect: the node may have changed
+/// them while the sequencer was away.
+#[tokio::test]
+async fn limits_are_fetched_again_on_a_reconnect() {
+    let (mut sequencer, tx_hash) = restored_with_long_pending(MockNode {
+        limits: limits_queue([unbounded_limits(), tight_limits_at(0)]),
+        scripts: scripts(vec![
+            StreamScript {
+                events: vec![live_event(&api_block(1, 0, 1, Vec::new()))],
+                then: StreamEnd::End,
+            },
+            StreamScript {
+                events: vec![live_event(&api_block(2, 1, 2, Vec::new()))],
+                then: StreamEnd::Hang,
+            },
+        ]),
+        ..MockNode::default()
+    });
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(), vec![tx_hash]],
+        "kept on the first connection, orphaned on the first block after the reconnect"
     );
 }
 

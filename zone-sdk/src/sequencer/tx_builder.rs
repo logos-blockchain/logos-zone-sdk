@@ -308,22 +308,12 @@ pub(super) fn find_own_key_index(
 pub(super) async fn create_inscribe_tx<Node>(
     node: &Node,
     funding: &FundingConfig,
-    channel_id: ChannelId,
     signing_key: &Ed25519Key,
-    inscription: Inscription,
-    parent: MsgId,
+    inscribe_op: InscriptionOp,
 ) -> Result<(SignedOps<Unverified, StandardMode>, MsgId, MantleTxBuilder), Error>
 where
     Node: adapter::Node + Sync,
 {
-    let signer = signing_key.public_key().into_unverified();
-
-    let inscribe_op = InscriptionOp {
-        channel_id,
-        inscription,
-        parent,
-        signer,
-    };
     let msg_id = inscribe_op.id();
 
     let (inscribe_tx, transfer_proof, pre_fund) =
