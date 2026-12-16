@@ -6,12 +6,18 @@
 use std::collections::HashMap;
 
 use lb_common_http_client::{ProcessedBlockEvent, Slot};
-use lb_core::mantle::{channel::ChannelState, ops::channel::ChannelId, transactions::hash::TxHash};
+use lb_core::mantle::{
+    channel::ChannelState,
+    ops::channel::{ChannelId, MsgId},
+    transactions::hash::TxHash,
+};
 use tracing::{debug, error, info, warn};
 
 use super::{
     TARGET,
-    block_fetch::{BlockEventResult, common_prefix, handle_block_event, orphans_from_shed},
+    block_fetch::{
+        BlockEventResult, common_prefix, handle_block_event, orphans_from_shed, parent_first,
+    },
     slot_clock::{SlotClock, slot_to_u64},
     state::{BlockShed, ChannelUpdateInfo, RefundCandidate, TxState},
     tx_builder::{fund_builder, sign_own_tx},
@@ -598,17 +604,19 @@ where
             deposits,
         } = result;
         let lineage_changed = channel_update.is_some();
-        let (adopted, mut orphaned) = channel_update.map_or_else(
-            || (Vec::new(), Vec::new()),
+        let (adopted, mut orphaned, new_channel_tip) = channel_update.map_or_else(
+            || (Vec::new(), Vec::new(), None),
             |update| {
-                Self::log_channel_update(&update);
                 let ChannelUpdateInfo {
-                    adopted, orphaned, ..
+                    adopted,
+                    orphaned,
+                    new_channel_tip,
                 } = update;
-                (adopted, orphaned)
+                (adopted, orphaned, Some(new_channel_tip))
             },
         );
-        // The diff's entries first, then the shed pass's, in chain order.
+        // The diff's entries, then the shed pass's, each parent ahead of
+        // the entries chained on it.
         let shed = match (self.state.as_mut(), self.current_tip) {
             (Some(s), Some(tip)) => s.shed_block(
                 tip,
@@ -639,6 +647,8 @@ where
                 orphaned.push(tx);
             }
         }
+        let orphaned = parent_first(orphaned, self.channel_id);
+        Self::log_channel_update(&orphaned, &adopted, new_channel_tip);
         // Publishing chains on the publish parent (channel tip + own pending
         // tail); after a config shed, on the message tip, so re-posts re-home.
         if let (Some(state), Some(tip)) = (self.state.as_ref(), self.current_tip) {
@@ -672,17 +682,21 @@ where
         (channel_update, deposits, finalized_items)
     }
 
-    fn log_channel_update(update: &ChannelUpdateInfo) {
+    fn log_channel_update(
+        orphaned: &[ChannelUpdateTx],
+        adopted: &[ChannelUpdateTx],
+        new_channel_tip: Option<MsgId>,
+    ) {
         debug!(target: TARGET,
             "ChannelUpdate: orphaned={}, adopted={}, new_tip={}",
-            update.orphaned.len(),
-            update.adopted.len(),
-            hex::encode(update.new_channel_tip.as_ref()),
+            orphaned.len(),
+            adopted.len(),
+            new_channel_tip.map_or_else(|| "unchanged".to_owned(), |tip| hex::encode(tip.as_ref())),
         );
-        for tx in &update.orphaned {
+        for tx in orphaned {
             Self::log_update_entry("orphaned", tx);
         }
-        for tx in &update.adopted {
+        for tx in adopted {
             Self::log_update_entry("adopted", tx);
         }
     }

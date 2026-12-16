@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZero};
+use std::num::NonZero;
 
 use lb_core::{
     crypto::Hash,
@@ -2738,4 +2738,38 @@ async fn wallet_tracks_deposit_and_transfer_through_finalization() {
             ),
         "finalized items carry the channel transfer"
     );
+}
+
+/// A parent is listed before the entry chained on it, wherever the shed or
+/// the diff put it; an entry chained on nothing listed keeps its place.
+#[test]
+fn parent_first_pulls_a_parent_ahead_of_its_child() {
+    let channel_id = ChannelId::from([7; 32]);
+    let parent_op = inscribe_op(channel_id, MsgId::root(), b"parent");
+    let parent_msg = parent_op.id();
+    let parent = unverified_tx_with_ops(vec![Op::ChannelInscribe(parent_op)]);
+    let child = unverified_tx_with_ops(vec![Op::ChannelInscribe(inscribe_op(
+        channel_id, parent_msg, b"child",
+    ))]);
+    let other = unverified_tx_with_ops(vec![Op::ChannelInscribe(inscribe_op(
+        channel_id,
+        MsgId::root(),
+        b"other",
+    ))]);
+    let expected = [parent.hash(), child.hash(), other.hash()];
+    let typed = |tx: &SignedOps<Unverified, StandardMode>| {
+        ChannelUpdateTx::Inscription(channel_inscriptions(tx, channel_id).remove(0))
+    };
+
+    let ordered = parent_first(
+        vec![
+            typed(&child),
+            typed(&other),
+            ChannelUpdateTx::Custom(parent),
+        ],
+        channel_id,
+    );
+
+    let hashes: Vec<TxHash> = ordered.iter().map(ChannelUpdateTx::tx_hash).collect();
+    assert_eq!(hashes, expected);
 }
