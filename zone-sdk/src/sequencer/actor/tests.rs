@@ -598,6 +598,12 @@ fn era_1_from_slot_1000() -> BTreeMap<u32, lb_common_http_client::EraTiming> {
     )])
 }
 
+/// A genesis that puts the clock's current slot at `slot`, with the mock's
+/// default one-second slots.
+fn genesis_with_clock_at(slot: i64) -> time::UtcDateTime {
+    time::UtcDateTime::now() - time::Duration::seconds(slot)
+}
+
 /// One live stream per connection, of empty blocks, one per `(id, slot)`,
 /// each on the block before it by id; every stream stays open after them.
 fn live_streams(connections: &[&[(u8, u64)]]) -> Arc<Mutex<VecDeque<StreamScript>>> {
@@ -735,6 +741,7 @@ async fn submit_signed_tx_refuses_a_tx_over_the_size_limit() {
 async fn limits_are_fetched_again_on_the_first_block_of_a_new_era() {
     let (mut sequencer, tx_hashes) = restored_with_pending(
         MockNode {
+            genesis_time: genesis_with_clock_at(500),
             later_eras: era_1_from_slot_1000(),
             limits: limits_queue([unbounded_limits(), tight_limits_at(1_001)]),
             scripts: live_blocks(&[(1, 1), (2, 2), (3, 1_001)]),
@@ -757,6 +764,7 @@ async fn limits_are_fetched_again_on_the_first_block_of_a_new_era() {
 #[tokio::test]
 async fn a_failed_limits_fetch_on_a_new_era_reconnects_before_judging() {
     let (mut sequencer, tx_hash) = restored_with_long_pending(MockNode {
+        genesis_time: genesis_with_clock_at(500),
         later_eras: era_1_from_slot_1000(),
         limits: limits_answers([Ok(unbounded_limits()), Err(()), Ok(tight_limits_at(1_001))]),
         scripts: live_streams(&[&[(1, 1), (2, 1_001), (3, 1_002)], &[(2, 1_001), (3, 1_002)]]),
@@ -777,6 +785,7 @@ async fn a_failed_limits_fetch_on_a_new_era_reconnects_before_judging() {
 async fn a_looser_era_keeps_an_entry_over_the_old_limit() {
     let (mut sequencer, _tx_hashes) = restored_with_pending(
         MockNode {
+            genesis_time: genesis_with_clock_at(500),
             later_eras: era_1_from_slot_1000(),
             limits: limits_queue([
                 tight_limits_at(0),
@@ -805,6 +814,7 @@ async fn a_looser_era_keeps_an_entry_over_the_old_limit_while_its_fetch_fails() 
     let blocks: &[(u8, u64)] = &[(1, 1_001), (2, 1_002)];
     let (mut sequencer, _tx_hashes) = restored_with_pending(
         MockNode {
+            genesis_time: genesis_with_clock_at(500),
             later_eras: era_1_from_slot_1000(),
             limits: limits_answers([
                 Ok(tight_limits_at(0)),
@@ -837,6 +847,7 @@ async fn an_era_with_the_same_limits_sheds_nothing() {
     };
     let (mut sequencer, _tx_hashes) = restored_with_pending(
         MockNode {
+            genesis_time: genesis_with_clock_at(500),
             later_eras: era_1_from_slot_1000(),
             limits: limits_queue([eight_bytes(0), eight_bytes(1_001)]),
             scripts: live_blocks(&[(1, 1), (2, 1_001), (3, 1_002)]),
@@ -848,6 +859,65 @@ async fn an_era_with_the_same_limits_sheds_nothing() {
     assert_eq!(
         orphaned_per_block(&mut sequencer, 3).await,
         vec![Vec::new(); 3]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// The era changes between the fetch of the limits and the first block,
+/// still of the previous era: the block is judged by the clock's era, the
+/// one a pending entry lands in.
+#[tokio::test]
+async fn a_looser_era_begun_before_the_first_block_keeps_an_entry_over_the_old_limit() {
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(1_500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([
+                tight_limits_at(0),
+                LimitsResponseBody {
+                    slot: 1_500,
+                    ..unbounded_limits()
+                },
+            ]),
+            scripts: live_blocks(&[(1, 999), (2, 1_001)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2]
+    );
+    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
+}
+
+/// Held limits of a newer era than a block's are kept: the node already
+/// mines under them, whether the block lagged behind the clock or a reorg
+/// returned to the previous era.
+#[tokio::test]
+async fn limits_of_a_newer_era_are_kept_for_a_block_of_the_previous_one() {
+    let (mut sequencer, _tx_hashes) = restored_with_pending(
+        MockNode {
+            genesis_time: genesis_with_clock_at(1_500),
+            later_eras: era_1_from_slot_1000(),
+            limits: limits_queue([
+                LimitsResponseBody {
+                    slot: 1_500,
+                    ..unbounded_limits()
+                },
+                tight_limits_at(1_500),
+            ]),
+            scripts: live_blocks(&[(1, 999), (2, 1_001)]),
+            ..MockNode::default()
+        },
+        &["too long", "chld"],
+    );
+
+    assert_eq!(
+        orphaned_per_block(&mut sequencer, 2).await,
+        vec![Vec::new(); 2],
+        "no second fetch: the tight limits are never taken"
     );
     assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 2);
 }
@@ -2399,6 +2469,17 @@ async fn custom_orphans_keep_all_inscriptions_in_chain_order() {
     );
 }
 
+/// The lineage entry `op` makes as a one-op tx.
+fn info_of(op: &InscriptionOp) -> InscriptionInfo {
+    InscriptionInfo {
+        tx_hash: unverified_tx_with_ops(vec![Op::ChannelInscribe(op.clone())]).hash(),
+        parent_msg: op.parent,
+        this_msg: op.id(),
+        payload: op.inscription.clone(),
+        signer: Some(op.signer),
+    }
+}
+
 /// The variant follows `orphaned`: nothing orphaned is an extension,
 /// otherwise a conflict whose prefix is the view at the tip after the shed
 /// passes, so it excludes what they orphaned.
@@ -2407,13 +2488,6 @@ async fn update_variant_follows_orphaned() {
     let channel_id = ChannelId::from([0; 32]);
     let key = Ed25519Key::from_bytes(&[0; 32]);
     let mut sequencer = ready_sequencer_with_channel(None, key).await;
-    let info_of = |op: &InscriptionOp| InscriptionInfo {
-        tx_hash: unverified_tx_with_ops(vec![Op::ChannelInscribe(op.clone())]).hash(),
-        parent_msg: op.parent,
-        this_msg: op.id(),
-        payload: op.inscription.clone(),
-        signer: Some(op.signer),
-    };
     let result = |adopted: Vec<ChannelUpdateTx>,
                   orphaned: Vec<ChannelUpdateTx>,
                   view_before: ViewBefore| BlockEventResult {
@@ -2492,6 +2566,76 @@ async fn update_variant_follows_orphaned() {
     );
     assert_eq!(hashes(&got), hashes(&[adopted]));
     assert_eq!(hashes(&orphaned), hashes(&[orphaned_entry]));
+}
+
+/// The diff's orphans and the shed's are one list: a parent the shed retires
+/// is reported ahead of the child the diff orphaned.
+#[tokio::test]
+async fn shed_parent_is_reported_ahead_of_the_diffs_child() {
+    let channel_id = ChannelId::from([0; 32]);
+    let key = Ed25519Key::from_bytes(&[0; 32]);
+    let mut sequencer = ready_sequencer_with_channel(None, key).await;
+
+    // Block 1 on LIB mines an entry on the root, so our pending parent on the
+    // root is off the branch and the shed retires it.
+    let mined = inscribe_op(channel_id, MsgId::root(), b"mined");
+    let mined_tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(mined.clone())]);
+    let lib = sequencer.state.as_ref().unwrap().lib();
+    sequencer.state.as_mut().unwrap().process_block(
+        header_id(1),
+        lib,
+        lib,
+        std::iter::empty(),
+        vec![BlockChannelTx::new(
+            Arc::new(mined_tx.clone()),
+            mined_tx.hash(),
+            ChannelTxKind::Inscription(info_of(&mined)),
+        )],
+        Vec::new(),
+        vec![],
+    );
+    sequencer.current_tip = Some(header_id(1));
+    let parent = inscribe_op(channel_id, MsgId::root(), b"parent");
+    let parent_tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(parent.clone())]);
+    sequencer
+        .state
+        .as_mut()
+        .unwrap()
+        .submit_inscription(
+            parent_tx,
+            MsgId::root(),
+            parent.id(),
+            parent.inscription.clone(),
+        )
+        .unwrap();
+
+    // The diff orphans only the child chained on that parent.
+    let child = info_of(&inscribe_op(channel_id, parent.id(), b"child"));
+    let (update, ..) = sequencer.apply_block_result(BlockEventResult {
+        finalized_items: Vec::new(),
+        channel_update: Some(ChannelUpdateInfo {
+            orphaned: vec![ChannelUpdateTx::Inscription(child.clone())],
+            adopted: Vec::new(),
+            new_channel_tip: mined.id(),
+        }),
+        view_before: ViewBefore::new(
+            &[info_of(&mined), info_of(&parent), child.clone()],
+            HashSet::new(),
+        ),
+        deposits: Vec::new(),
+    });
+
+    let ChannelUpdate::Conflict { orphaned, .. } = update else {
+        panic!("an orphaned entry makes a conflict")
+    };
+    assert_eq!(
+        orphaned
+            .iter()
+            .map(ChannelUpdateTx::tx_hash)
+            .collect::<Vec<_>>(),
+        [info_of(&parent).tx_hash, child.tx_hash],
+        "the shed's parent ahead of the diff's child"
+    );
 }
 
 /// A pending bundle whose transfer input is gone from the branch on a block

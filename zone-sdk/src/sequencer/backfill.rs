@@ -289,17 +289,18 @@ where
         })
     }
 
-    /// Takes the node's limits again when a block at `tip_slot` is the first
-    /// seen in an era other than the one the held limits are of. No block is
-    /// judged by another era's limits: a failed fetch is returned instead.
+    /// Takes the node's limits again when the era of a block at `tip_slot`,
+    /// or the clock's, is newer than the one the held limits are of: a
+    /// pending entry lands under the node's current limits, never an older
+    /// era's. No block is judged by an older era's limits: a failed fetch is
+    /// returned instead.
     pub(super) async fn refresh_limits_at(&mut self, tip_slot: Slot) -> Result<(), Error> {
-        let Some(eras) = self.slot_clock.as_ref().map(SlotClock::era_schedule) else {
+        let Some(slot_clock) = self.slot_clock.as_ref() else {
             return Ok(());
         };
-        if self
-            .limits
-            .is_some_and(|held| held.era == eras.at_slot(tip_slot).era)
-        {
+        let eras = slot_clock.era_schedule();
+        let era = eras.at_slot(tip_slot.max(slot_clock.current_slot())).era;
+        if self.limits.is_some_and(|held| held.era >= era) {
             return Ok(());
         }
         self.limits = Some(Self::fetch_limits(&self.node, eras).await?);

@@ -1,5 +1,7 @@
 //! Crate error type.
 
+use std::path::PathBuf;
+
 /// Errors returned by the `λSQL` library.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -45,9 +47,31 @@ pub enum Error {
     #[error("SQL parameter representation is not supported by \u{3bb}SQL")]
     UnsupportedParameter,
 
+    /// The linked `SQLite` build cannot replay the supported payload version.
+    #[error("SQLite build is incompatible with Logos SQL payload v{payload_version}: {detail}")]
+    UnsupportedSqliteBuild {
+        payload_version: u16,
+        detail: String,
+    },
+
     /// Participant-local bookkeeping is missing or malformed.
     #[error("invalid local state: {0}")]
     InvalidLocalState(&'static str),
+
+    /// The state directory belongs to a different channel.
+    #[error("state directory belongs to a different channel. Use a fresh state directory")]
+    StateDirectoryChannelMismatch,
+
+    /// An existing database belongs to an unsupported local schema.
+    #[error(
+        "unsupported local database schema version {found} in {} (supported: {supported}); preserve the old state and use a fresh state directory, or reopen it with a compatible release",
+        .path.display()
+    )]
+    UnsupportedDatabaseVersion {
+        path: PathBuf,
+        found: i32,
+        supported: i32,
+    },
 
     /// The local publication queue is full or its SDK checkpoint needs saving.
     #[error("publication is pending; retry once the local queue can accept writes")]
