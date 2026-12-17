@@ -5207,6 +5207,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "logos-blockchain-tui-zone"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "hex",
+ "logos-blockchain-core",
+ "logos-blockchain-key-management-system-service",
+ "logos-blockchain-zone-sdk",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "logos-blockchain-tx-service"
 version = "0.4.0"
 source = "git+https://github.com/logos-blockchain/logos-blockchain.git?rev=445493b010c45601f4f38fb99e4b124f0668aa1c#445493b010c45601f4f38fb99e4b124f0668aa1c"
@@ -8863,6 +8883,7 @@ checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

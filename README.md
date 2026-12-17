@@ -9,6 +9,8 @@ This workspace contains:
 - `module-backend`: `logos-blockchain-zone-sdk-module-backend`, the SDK's `adapter::Node`
   over `blockchain_module` instead of the node's HTTP API.
 - `tests/zone-sdk` and `tests/logos-sql`: their Cucumber suites.
+- `examples/tui-zone`: `logos-blockchain-tui-zone`, a terminal sequencer that
+  publishes text inscriptions; the code of the inscription tutorial.
 
 ## Development
 

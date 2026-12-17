@@ -1,5 +1,5 @@
 [workspace]
-members  = ["logos_sql", "module-backend", "tests/logos-sql", "tests/zone-sdk", "zone-sdk"]
+members  = ["examples/tui-zone", "logos_sql", "module-backend", "tests/logos-sql", "tests/zone-sdk", "zone-sdk"]
 resolver = "2"
 
 [workspace.package]
@@ -51,6 +51,9 @@ thiserror                        = { default-features = false, version = "2.0" }
 time                             = { default-features = false, version = "0.3" }
 tokio                            = { default-features = false, version = "1" }
 tracing                          = { default-features = false, version = "0.1" }
+tracing-appender                 = { default-features = false, version = "0.2" }
+tracing-subscriber               = { default-features = false, version = "0.3" }
+uuid                             = { default-features = false, version = "1" }
 zeroize                          = { default-features = false, version = "1" }
 
 [profile.release]
