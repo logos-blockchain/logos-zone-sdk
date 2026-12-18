@@ -1368,7 +1368,13 @@ fn is_write_applied(
 // to skip. Storage, locking, and other local failures must halt replay so the
 // same channel position can be retried without diverging from other replicas.
 fn is_deterministic_sql_error(error: &rusqlite::Error) -> bool {
-    if error.sqlite_error().is_some_and(|error| {
+    // rusqlite's sqlite_error() omits errors with a position in the SQL text.
+    let sqlite = match error {
+        rusqlite::Error::SqlInputError { error, .. } => Some(error),
+        _ => error.sqlite_error(),
+    };
+
+    if sqlite.is_some_and(|error| {
         matches!(
             error.extended_code,
             SQLITE_ERROR_RETRY | SQLITE_ERROR_SNAPSHOT
@@ -1377,7 +1383,7 @@ fn is_deterministic_sql_error(error: &rusqlite::Error) -> bool {
         return false;
     }
 
-    match error.sqlite_error_code() {
+    match sqlite.map(|error| error.code) {
         Some(
             SqliteErrorCode::Unknown
             | SqliteErrorCode::TooBig
@@ -2634,6 +2640,46 @@ pub mod tests {
                 .expect("row count should be readable"),
             0
         );
+    }
+
+    #[test]
+    fn local_and_transient_sqlite_errors_still_require_a_retry() {
+        use libsqlite3_sys as ffi;
+
+        for code in [
+            ffi::SQLITE_ERROR_RETRY,
+            ffi::SQLITE_ERROR_SNAPSHOT,
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_LOCKED,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_IOERR,
+        ] {
+            let error = ffi::Error::new(code);
+            let failure = rusqlite::Error::SqliteFailure(error, None);
+            let input = rusqlite::Error::SqlInputError {
+                error,
+                msg: String::new(),
+                sql: String::new(),
+                offset: 0,
+            };
+
+            assert!(!super::is_deterministic_sql_error(&failure), "{failure:?}");
+            assert!(!super::is_deterministic_sql_error(&input), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn only_local_input_errors_include_the_statement() {
+        let sql = "DELETE FROM items WHERE missing = 'private value'";
+        let Error::Database(error) = rejected_application_sql(sql) else {
+            panic!("expected a local SQL error");
+        };
+        assert!(matches!(error, rusqlite::Error::SqlInputError { .. }));
+        assert!(error.to_string().contains(sql));
+
+        let reason = Error::RejectedSql(error).to_string();
+        assert!(reason.contains("offset"));
+        assert!(!reason.contains("private value"));
     }
 
     #[test]
