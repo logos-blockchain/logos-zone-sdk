@@ -1099,6 +1099,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_column_reference_does_not_block_replay() {
+        fn write(id: u8, sql: &str) -> FinalizedTx {
+            let write = encoded_write(&transaction(sql, vec![]));
+            finalized(&write.payload, id)
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut db = open_databases(dir.path()).unwrap();
+        let expected = checkpoint(4, 4);
+        let event = blocks_processed(
+            expected.clone(),
+            vec![],
+            vec![],
+            vec![
+                write(1, "CREATE TABLE items(title TEXT)"),
+                write(2, "ALTER TABLE items RENAME COLUMN title TO name"),
+                write(3, "DELETE FROM items WHERE title = 'old title'"),
+                write(4, "INSERT INTO items(name) VALUES ('new title')"),
+            ],
+        );
+
+        on_event(&mut db, &event, ChannelId::from(CHANNEL_ID)).unwrap();
+
+        assert_eq!(db.rejected_write_count().unwrap(), 1);
+        assert_eq!(item_count(db.lib_path()), 1);
+        assert_eq!(item_count(db.live_path()), 1);
+        assert_eq!(db.load_checkpoint().unwrap().unwrap().lib, expected.lib);
+    }
+
+    #[test]
+    fn an_unknown_function_is_rejected_and_replay_continues() {
+        assert_rejected_sql_allows_replay("CREATE TABLE broken AS SELECT missing_function()");
+    }
+
+    #[test]
     fn endless_channel_sql_is_rejected_and_replay_continues() {
         assert_rejected_sql_allows_replay(
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c)

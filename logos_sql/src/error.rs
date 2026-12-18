@@ -2,6 +2,17 @@
 
 use std::path::PathBuf;
 
+// SqlInputError's display includes the entire statement. Keep it out of
+// rejection records and logs while preserving the source error for callers.
+fn rejection_reason(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqlInputError { offset, .. } => {
+            format!("SQL input error at byte offset {offset}")
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// Errors returned by the `λSQL` library.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -83,7 +94,7 @@ pub enum Error {
 
     /// SQL received from the channel was rejected deterministically by
     /// `SQLite`.
-    #[error("channel SQL was rejected: {0}")]
+    #[error("channel SQL was rejected: {}", rejection_reason(.0))]
     RejectedSql(#[source] rusqlite::Error),
 
     /// The application transaction exceeded the SQLite execution allowance.
