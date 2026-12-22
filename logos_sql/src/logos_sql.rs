@@ -7,13 +7,12 @@ use std::{
 
 use lb_key_management_system_service::keys::{Ed25519Key, ZkPublicKey};
 use lb_zone_sdk::{
-    CommonHttpClient,
-    adapter::NodeHttpClient,
+    adapter::Node,
     node_types::ChannelId,
     sequencer::{FundingConfig, ZoneSequencer},
 };
+use lb_zone_sdk_module_backend::NodeModuleClient;
 use rand::rngs::OsRng;
-use reqwest::Url;
 use rusqlite::Connection;
 
 use crate::{
@@ -29,8 +28,6 @@ use crate::{
 pub struct LogosSqlConfig {
     /// Channel carrying the write log.
     pub channel_id: ChannelId,
-    /// Base URL of the node HTTP API.
-    pub node_url: Url,
     /// Directory containing this participant's local databases for this
     /// channel.
     pub state_dir: PathBuf,
@@ -86,8 +83,24 @@ pub struct LogosSql {
 }
 
 impl LogosSql {
-    /// Opens local state, starts replication, and waits for the initial channel
-    /// history to be processed.
+    /// Starts on the node in `blockchain_module`, the one every module of a
+    /// Logos application shares, so there is no address to configure. See
+    /// [`Self::start_with_node`] for what starting does.
+    ///
+    /// Only for code running inside a Logos module: elsewhere the `lp_*`
+    /// symbols of `logos-protocol` are missing when the program is linked. Use
+    /// [`Self::start_with_node`] with a
+    /// [`NodeHttpClient`](lb_zone_sdk::adapter::NodeHttpClient) there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start_with_node`].
+    pub async fn start(config: LogosSqlConfig) -> Result<Self, Error> {
+        Self::start_with_node(config, NodeModuleClient::new()).await
+    }
+
+    /// Opens local state, starts replication over `node`, and waits for the
+    /// initial channel history to be processed.
     ///
     /// With `writer: None`, this follows the channel without publishing.
     /// Execution and displacement retries then return [`Error::ReadOnly`].
@@ -99,7 +112,10 @@ impl LogosSql {
     /// Returns an error if no Tokio runtime is active, the local state cannot
     /// be opened, or the replication task stops before becoming ready.
     /// Read-only startup also rejects state with pending local publications.
-    pub async fn start(config: LogosSqlConfig) -> Result<Self, Error> {
+    pub async fn start_with_node<N>(config: LogosSqlConfig, node: N) -> Result<Self, Error>
+    where
+        N: Node + Clone + Send + Sync + 'static,
+    {
         tokio::runtime::Handle::try_current().map_err(|_| Error::RuntimeUnavailable)?;
 
         let publication = config
@@ -115,8 +131,6 @@ impl LogosSql {
         let lib_path = db.lib_path().to_owned();
         let live_path = db.live_path().to_owned();
         let checkpoint = db.load_checkpoint()?;
-
-        let node = NodeHttpClient::new(CommonHttpClient::new(None), config.node_url);
 
         let read_only = config.writer.is_none();
         let writer = config.writer.unwrap_or_else(|| {
@@ -346,7 +360,7 @@ mod tests {
 
     use super::{LogosSql, LogosSqlConfig};
     use crate::{
-        db::tests::{MAX_INSCRIPTION_SIZE, TEST_CHANNEL_ID, open_databases},
+        db::tests::{MAX_INSCRIPTION_SIZE, TEST_CHANNEL_ID, open_databases, unreachable_node},
         error::Error,
         sql::TransactionBuilder,
     };
@@ -362,12 +376,14 @@ mod tests {
             .unwrap();
         drop(db);
 
-        let result = LogosSql::start(LogosSqlConfig {
-            channel_id: TEST_CHANNEL_ID.into(),
-            writer: None,
-            node_url: "http://127.0.0.1:1".parse().unwrap(),
-            state_dir: directory.path().to_owned(),
-        })
+        let result = LogosSql::start_with_node(
+            LogosSqlConfig {
+                channel_id: TEST_CHANNEL_ID.into(),
+                writer: None,
+                state_dir: directory.path().to_owned(),
+            },
+            unreachable_node(),
+        )
         .await;
 
         assert!(matches!(result, Err(Error::InvalidLocalState(_))));

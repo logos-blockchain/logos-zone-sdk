@@ -18,6 +18,10 @@ use tracing::{debug, warn};
 
 const TARGET: &str = "zone_sdk::module_backend";
 const STREAM_CAPACITY: usize = 64;
+/// The most transactions a block may hold, in every era so far.
+const MAX_TRANSACTIONS: u16 = 1024;
+/// The most bytes a block's transactions may take, in every era so far.
+const MAX_TRANSACTIONS_SIZE: u32 = 2 * 1024 * 1024;
 
 type Callback<T> = Box<dyn FnOnce(Result<T, ModuleError>) + Send + 'static>;
 
@@ -110,6 +114,15 @@ impl NodeModuleClient {
     }
 }
 
+const fn limits_at(slot: u64) -> LimitsResponseBody {
+    LimitsResponseBody {
+        slot,
+        max_transactions: MAX_TRANSACTIONS,
+        max_transactions_size: MAX_TRANSACTIONS_SIZE,
+        max_op_data_size: MAX_TRANSACTIONS_SIZE / 8 * 7,
+    }
+}
+
 fn to_sdk_error(e: &ModuleError) -> Error {
     match e {
         ModuleError::Transport { .. } => Error::Client(e.to_string()),
@@ -132,14 +145,15 @@ impl Node for NodeModuleClient {
         self.call(BlockchainModuleClient::time_info_async).await
     }
 
+    /// The limits every era so far has had, at the module's current slot.
+    ///
     /// `blockchain_module` has no call for the node's limits yet: the node's C
-    /// bindings do not expose them. Everything else in the SDK works without
-    /// this; only `ZoneSequencer::max_inscription_size` reports the error.
+    /// bindings do not expose them. The SDK needs them to connect at all, so
+    /// they are written down here until the module can be asked. An era that
+    /// raises them only leaves inscriptions smaller than they could be; one
+    /// that lowers them needs this changed.
     async fn limits(&self) -> Result<LimitsResponseBody, Error> {
-        Err(Error::Server(format!(
-            "{}: limits are not exposed by the module",
-            self.module
-        )))
+        Ok(limits_at(self.time_info().await?.current_slot))
     }
 
     async fn channel_state(&self, channel_id: ChannelId) -> Result<Option<ChannelState>, Error> {

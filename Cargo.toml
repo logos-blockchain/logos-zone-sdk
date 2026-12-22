@@ -32,6 +32,7 @@ lb-testing-framework             = { default-features = false, git = "https://gi
 lb-time                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-time", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
 lb-utils                         = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-utils", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
 lb-zone-sdk                      = { default-features = false, package = "logos-blockchain-zone-sdk", path = "zone-sdk" }
+lb-zone-sdk-module-backend       = { default-features = false, package = "logos-blockchain-zone-sdk-module-backend", path = "module-backend" }
 libsqlite3-sys                   = { default-features = false, version = "=0.39.1" }
 logos-blockchain-client          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain-module.git", rev = "60a768f7f1ba27759a5e9161e7dd30d23b620a40" }
 logos-blockchain-tests           = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }

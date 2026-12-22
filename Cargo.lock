@@ -5443,6 +5443,7 @@ dependencies = [
  "logos-blockchain-log-targets",
  "logos-blockchain-utils",
  "logos-blockchain-zone-sdk",
+ "logos-blockchain-zone-sdk-module-backend",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",
