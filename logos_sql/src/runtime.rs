@@ -3,7 +3,7 @@
 use std::{num::NonZeroU16, thread, time::Duration};
 
 use lb_zone_sdk::{
-    adapter::NodeHttpClient,
+    adapter::Node,
     node_types::{ChannelId, Inscription},
     sequencer::{Event, SequencerCheckpoint, ZoneSequencer, channel_inscriptions},
 };
@@ -62,8 +62,8 @@ pub struct RuntimeHandle {
 }
 
 /// Starts the dedicated thread that owns the sequencer and database writer.
-pub fn spawn(
-    sequencer: ZoneSequencer<NodeHttpClient>,
+pub fn spawn<N: Node + Clone + Send + Sync + 'static>(
+    sequencer: ZoneSequencer<N>,
     db: Databases,
     channel_id: ChannelId,
     restored_checkpoint: Option<SequencerCheckpoint>,
@@ -234,9 +234,9 @@ struct PendingEvent {
 }
 
 impl Runtime {
-    fn spawn(
+    fn spawn<N: Node + Clone + Send + Sync + 'static>(
         self,
-        sequencer: ZoneSequencer<NodeHttpClient>,
+        sequencer: ZoneSequencer<N>,
         restored_checkpoint: Option<SequencerCheckpoint>,
     ) -> Result<JoinHandle<Result<(), Error>>, Error> {
         // SQL and database rebuilds are synchronous. Keep the existing owner
@@ -261,9 +261,9 @@ impl Runtime {
         Ok(task)
     }
 
-    async fn run(
+    async fn run<N: Node + Clone + Send + Sync + 'static>(
         mut self,
-        mut sequencer: ZoneSequencer<NodeHttpClient>,
+        mut sequencer: ZoneSequencer<N>,
         restored_checkpoint: Option<SequencerCheckpoint>,
     ) -> Result<(), Error> {
         self.recover_published_write(restored_checkpoint.as_ref())?;
@@ -486,7 +486,10 @@ impl Runtime {
     }
 
     /// Publication failures leave the committed write pending for retry.
-    async fn publish_queued_writes(&mut self, sequencer: &mut ZoneSequencer<NodeHttpClient>) {
+    async fn publish_queued_writes<N: Node + Clone + Send + Sync + 'static>(
+        &mut self,
+        sequencer: &mut ZoneSequencer<N>,
+    ) {
         let result = self
             .advance_publish(sequencer)
             .await
@@ -513,10 +516,10 @@ impl Runtime {
         self.next_publish_at = Instant::now() + delay;
     }
 
-    fn apply_event(
+    fn apply_event<N: Node + Clone + Send + Sync + 'static>(
         &mut self,
         event: &Event,
-        sequencer: &ZoneSequencer<NodeHttpClient>,
+        sequencer: &ZoneSequencer<N>,
     ) -> Result<(), Error> {
         if let Some(rebuild) = applier::on_event(&mut self.db, event, self.channel_id)? {
             let history = sequencer.channel_history();
@@ -526,7 +529,11 @@ impl Runtime {
         Ok(())
     }
 
-    fn handle_event(&mut self, event: Event, sequencer: &ZoneSequencer<NodeHttpClient>) {
+    fn handle_event<N: Node + Clone + Send + Sync + 'static>(
+        &mut self,
+        event: Event,
+        sequencer: &ZoneSequencer<N>,
+    ) {
         let result = self.apply_event(&event, sequencer);
 
         match result {
@@ -540,9 +547,9 @@ impl Runtime {
         }
     }
 
-    fn retry_pending_event(
+    fn retry_pending_event<N: Node + Clone + Send + Sync + 'static>(
         &mut self,
-        sequencer: &ZoneSequencer<NodeHttpClient>,
+        sequencer: &ZoneSequencer<N>,
     ) -> Result<(), Error> {
         if let Some(pending) = self.event_pending_retry.take() {
             return self.retry_event(pending, sequencer);
@@ -551,10 +558,10 @@ impl Runtime {
         Ok(())
     }
 
-    fn retry_event(
+    fn retry_event<N: Node + Clone + Send + Sync + 'static>(
         &mut self,
         pending: PendingEvent,
-        sequencer: &ZoneSequencer<NodeHttpClient>,
+        sequencer: &ZoneSequencer<N>,
     ) -> Result<(), Error> {
         let event = pending.event;
 
@@ -603,9 +610,9 @@ impl Runtime {
         !self.read_only && self.sequencer_ready && !self.ready_checkpoint_pending
     }
 
-    async fn advance_publish(
+    async fn advance_publish<N: Node + Clone + Send + Sync + 'static>(
         &mut self,
-        sequencer: &mut ZoneSequencer<NodeHttpClient>,
+        sequencer: &mut ZoneSequencer<N>,
     ) -> Result<(), Error> {
         // Do not publish a pending write that the unfinished rebuild removes.
         if self.db.rebuild_required()? {

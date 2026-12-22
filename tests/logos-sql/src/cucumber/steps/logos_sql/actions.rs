@@ -2,7 +2,7 @@
 
 use futures::future::join_all;
 use lb_core::mantle::gas::GasCost;
-use lb_zone_sdk::sequencer::FundingConfig;
+use lb_zone_sdk::{CommonHttpClient, adapter::NodeHttpClient, sequencer::FundingConfig};
 use logos_blockchain_tests::cucumber::error::StepError;
 use logos_sql::{LogosSql, LogosSqlConfig, PublicationConfig, TransactionBuilder, WriterConfig};
 use tracing::info;
@@ -87,9 +87,12 @@ pub(super) async fn start_instances(
             }
         };
 
+        let node = NodeHttpClient::new(
+            CommonHttpClient::new(None),
+            world.sdk.zone_node_url_for_sequencer(&row.sequencer)?,
+        );
         let config = LogosSqlConfig {
             channel_id: world.sdk.zone.sequencer_channel_id(&row.sequencer)?,
-            node_url: world.sdk.zone_node_url_for_sequencer(&row.sequencer)?,
             writer,
             state_dir: world
                 .sdk
@@ -109,7 +112,7 @@ pub(super) async fn start_instances(
             "Starting Logos SQL instance"
         );
 
-        let instance = LogosSql::start(config).await?;
+        let instance = LogosSql::start_with_node(config, node).await?;
         world.logos_sql.insert(row.alias, instance)?;
     }
 

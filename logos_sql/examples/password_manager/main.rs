@@ -110,8 +110,8 @@ enum AppError {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> AppResult<()> {
-    let (config, encryption) = config::from_args()?;
-    let manager = PasswordManager::start(config, encryption).await?;
+    let (config, node, encryption) = config::from_args()?;
+    let manager = PasswordManager::start(config, node, encryption).await?;
 
     let result = repl::run(&manager).await;
 

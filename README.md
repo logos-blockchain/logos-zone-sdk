@@ -47,6 +47,14 @@ uses the SDK from the same workspace snapshot, so a SQL tag selects the
 matching SDK source. Record the compatible node revision with each release.
 Maintenance branches can carry fixes for older supported node versions.
 
+### Which node SQL runs on
+
+`LogosSql::start` uses the node in `blockchain_module`, the one every module of a Logos
+application shares: there is no address to configure. It only links inside a Logos
+module, where `logos-protocol` provides the `lp_*` symbols. Everywhere else, and for any
+other `adapter::Node`, pass the node to `LogosSql::start_with_node`, for example
+`NodeHttpClient::new(CommonHttpClient::new(None), url)` for a node's HTTP API.
+
 ### SQL compatibility and state reset
 
 Logos SQL writes payload version 3 and uses local database schema version 1.

@@ -1541,6 +1541,8 @@ pub mod tests {
     use std::{fs, path::Path};
 
     use lb_zone_sdk::{
+        CommonHttpClient,
+        adapter::NodeHttpClient,
         node_types::{HeaderId, MsgId, Slot},
         sequencer::SequencerCheckpoint,
     };
@@ -1561,6 +1563,14 @@ pub mod tests {
     /// The most bytes an inscription may take in the tests' era: today's limit.
     pub const MAX_INSCRIPTION_SIZE: u32 = 1_835_008;
     pub const TEST_CHANNEL_ID: [u8; 32] = [1; 32];
+
+    /// A node nothing answers for.
+    pub fn unreachable_node() -> NodeHttpClient {
+        NodeHttpClient::new(
+            CommonHttpClient::new(None),
+            "http://127.0.0.1:1".parse().unwrap(),
+        )
+    }
 
     pub fn open_databases(directory: &Path) -> Result<Databases, Error> {
         Databases::open(
@@ -1883,12 +1893,14 @@ pub mod tests {
         let rebuild_path = dir.path().join(super::REBUILD_DATABASE_FILE);
         fs::write(&rebuild_path, b"interrupted rebuild").unwrap();
 
-        let result = LogosSql::start(LogosSqlConfig {
-            channel_id: [2; 32].into(),
-            node_url: "http://127.0.0.1:1".parse().unwrap(),
-            state_dir: dir.path().to_owned(),
-            writer: None,
-        })
+        let result = LogosSql::start_with_node(
+            LogosSqlConfig {
+                channel_id: [2; 32].into(),
+                state_dir: dir.path().to_owned(),
+                writer: None,
+            },
+            unreachable_node(),
+        )
         .await;
 
         assert!(matches!(result, Err(Error::StateDirectoryChannelMismatch)));

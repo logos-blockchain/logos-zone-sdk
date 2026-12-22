@@ -4,6 +4,7 @@
 //! application ends and the replication library begins. Domain operations are
 //! translated into parameterized SQL writes here.
 
+use lb_zone_sdk::adapter::NodeHttpClient;
 use logos_sql::{
     Displacement, DisplacementReason, Error as LogosSqlError, LogosSql, LogosSqlConfig,
     TransactionBuilder, TxId,
@@ -134,9 +135,13 @@ pub struct PasswordManager {
 
 impl PasswordManager {
     /// Starts `λSQL`, catches up with the channel, and prepares the database.
-    pub async fn start(config: LogosSqlConfig, encryption: Encryption) -> AppResult<Self> {
+    pub async fn start(
+        config: LogosSqlConfig,
+        node: NodeHttpClient,
+        encryption: Encryption,
+    ) -> AppResult<Self> {
         let manager = Self {
-            logos_sql: LogosSql::start(config).await?,
+            logos_sql: LogosSql::start_with_node(config, node).await?,
             encryption,
         };
 

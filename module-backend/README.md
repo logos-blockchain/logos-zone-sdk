@@ -13,5 +13,6 @@ Runs inside a Logos module loaded next to `blockchain_module`.
 node types on both sides of the backend are different types and it will not compile.
 Bump the client pin in the root `Cargo.toml` together with the node revision.
 
-`limits()` returns an error: `blockchain_module` has no call for the node's limits
-yet, so `ZoneSequencer::max_inscription_size` fails on this backend.
+`blockchain_module` has no call for the node's limits yet, so `limits()` answers with
+the ones every era so far has had (1024 transactions and 2 MiB a block). Ask the module
+once it exposes them.
