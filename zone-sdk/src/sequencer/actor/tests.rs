@@ -9,11 +9,11 @@ use lb_core::{
     mantle::{
         Note, Op, SignedOps, Utxo,
         channel::{SlotTimeframe, SlotTimeout},
-        ledger::{BoundedInputs, Outputs, verification_mode::StandardMode},
+        ledger::{BoundedInputs, verification_mode::StandardMode},
         ops::{
             OpProof, OpProofRef, OpRef,
             channel::{
-                MsgId, UnverifiedChannelKeys, VerifiedChannelKeys,
+                UnverifiedChannelKeys, VerifiedChannelKeys,
                 config::ChannelConfigOp,
                 deposit::{DepositOp, Metadata},
                 inscribe::{Inscription, InscriptionOp},
@@ -23,6 +23,7 @@ use lb_core::{
         traits::Hashable as _,
         transactions::{OpProofs, Ops, TxList, states::Unverified},
     },
+    proofs::channel_multi_sig_proof::{IndexedSignature, IndexedSignatures},
 };
 use lb_http_api_common::bodies::mantle::LimitsResponseBody;
 use lb_key_management_system_service::keys::{Ed25519Key, ZkKey};
@@ -34,7 +35,6 @@ use super::{
     super::{
         block_fetch::ViewBefore,
         block_states::{BlockChannelTx, ChannelTxKind},
-        state::PendingBundle,
         types::{ConfigInfo, FinalizedOp, InscriptionInfo, SequencerConfig},
         zone_sequencer::track_pending_tx,
     },
@@ -219,8 +219,8 @@ async fn submit_signed_tx_refuses_a_parent_with_a_mined_child() {
         .handle()
         .submit_signed_tx(on_tip_tx, on_tip.id())
         .expect("a tx on the publish tip is accepted");
-    assert_eq!(result.tx.inscription().parent_msg, mined.id());
-    assert_eq!(result.tx.inscription().this_msg, on_tip.id());
+    assert_eq!(result.tx.parent_msg, mined.id());
+    assert_eq!(result.tx.this_msg, on_tip.id());
     assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 1);
 }
 
@@ -1549,8 +1549,7 @@ async fn publish_after_bundle_chains_on_the_bundle_inscription_tip() {
         .submit_signed_tx(bundle, inscribe_msg)
         .expect("bundle submit should be accepted");
     assert_eq!(
-        result.tx.inscription().this_msg,
-        inscribe_msg,
+        result.tx.this_msg, inscribe_msg,
         "the bundle's resulting tip is its inscription"
     );
 
@@ -1560,8 +1559,7 @@ async fn publish_after_bundle_chains_on_the_bundle_inscription_tip() {
         .await
         .expect("publish after bundle should be accepted");
     assert_eq!(
-        published.tx.inscription().parent_msg,
-        inscribe_msg,
+        published.tx.parent_msg, inscribe_msg,
         "the next publish must chain after the pending bundle's inscription"
     );
 }
@@ -1681,11 +1679,9 @@ async fn config_only_block_orphans_pending_inscription_but_keeps_message_tip() {
 }
 
 #[test]
-fn track_pending_tx_classifies_atomic_bundle_with_withdraws() {
-    // Bundle: [ChannelWithdraw(channel_id), ChannelInscribe(channel_id)]
-    // Restore should put it in pending (not pending_other) with the
-    // withdraws field populated, so on orphan we emit
-    // ChannelUpdateTx::AtomicWithdraw (not Inscription).
+fn track_pending_tx_tracks_an_inscribe_plus_withdraw_tx_opaquely() {
+    // `[ChannelWithdraw, ChannelInscribe]` is not a shape the SDK publishes:
+    // restore tracks it in pending_other, reported whole as custom.
     use lb_core::mantle::NoteId;
     use lb_groth16::Fr;
 
@@ -1705,7 +1701,7 @@ fn track_pending_tx_classifies_atomic_bundle_with_withdraws() {
     let mantle_tx = Ops::new(
         FORK_DIGEST,
         [
-            Op::ChannelWithdraw(withdraw_op.clone()),
+            Op::ChannelWithdraw(withdraw_op),
             Op::ChannelInscribe(inscribe_op),
         ],
     );
@@ -1715,23 +1711,15 @@ fn track_pending_tx_classifies_atomic_bundle_with_withdraws() {
     let mut state = TxState::new(HeaderId::from([0; 32]), MsgId::root());
     track_pending_tx(&mut state, signed_tx, channel_id).unwrap();
 
-    let pending = state
-        .pending_inscription(&tx_hash)
-        .expect("bundle should be in pending inscriptions");
-    let PendingBundle::Withdraw { withdraws, .. } = &pending.bundle else {
-        panic!("bundle should be a withdraw bundle");
-    };
-    assert_eq!(withdraws.len(), 1, "bundle should carry one WithdrawInfo");
-    assert_eq!(withdraws[0].op, withdraw_op);
     assert!(
-        !state.pending_other_contains(&tx_hash),
-        "bundle should not be in pending_other"
+        state.pending_inscription(&tx_hash).is_none(),
+        "not an own inscription"
     );
+    assert!(state.pending_other_contains(&tx_hash));
 }
 
 #[test]
-fn track_pending_tx_classifies_plain_inscription_with_none_withdraws() {
-    // Plain inscription: pending with `withdraws == None`.
+fn track_pending_tx_tracks_a_plain_inscription_as_own() {
     let channel_id = ChannelId::from([2u8; 32]);
     let inscribe_op = InscriptionOp {
         channel_id,
@@ -1748,10 +1736,11 @@ fn track_pending_tx_classifies_plain_inscription_with_none_withdraws() {
     let mut state = TxState::new(HeaderId::from([0; 32]), MsgId::root());
     track_pending_tx(&mut state, signed_tx, channel_id).unwrap();
 
-    let pending = state
-        .pending_inscription(&tx_hash)
-        .expect("plain inscription should be in pending inscriptions");
-    assert!(matches!(pending.bundle, PendingBundle::Plain));
+    assert!(
+        state.pending_inscription(&tx_hash).is_some(),
+        "plain inscription should be in pending inscriptions"
+    );
+    assert!(!state.pending_other_contains(&tx_hash));
 }
 
 #[test]
@@ -2635,99 +2624,6 @@ async fn shed_parent_is_reported_ahead_of_the_diffs_child() {
     );
 }
 
-/// A pending bundle whose transfer input is gone from the branch on a block
-/// that moves no message (a deposit reorged out changes no lineage entry) is
-/// kept while the deposit may re-land, then expires un-refunded: a fresh fee
-/// note brings no deposit back, and the bundle would otherwise be re-funded
-/// and re-posted forever while holding the publish parent.
-#[tokio::test]
-async fn dead_input_bundle_expires_without_a_lineage_change() {
-    use lb_core::mantle::transactions::MantleTxBuilder;
-
-    let channel_id = ChannelId::from([0; 32]);
-    let key = Ed25519Key::from_bytes(&[0; 32]);
-    let mut sequencer = ready_sequencer_with_channel(None, key).await;
-    assert_eq!(sequencer.current_tip, Some(header_id(1)));
-    let window = sequencer.config.stale_refund_slots;
-    assert!(window > 0, "fixture: the refund window is on");
-
-    // A withdraw bundle on the channel tip spending a note the channel does
-    // not hold on this branch, funded at slot 0.
-    let (_, utxo) = utxo_with_sk();
-    let withdraw_op = ChannelWithdrawOp {
-        channel_id,
-        inputs: BoundedInputs::from(utxo.id()).into(),
-    };
-    let transfer_op = lb_core::mantle::ops::channel::channel_transfer::ChannelTransferOp {
-        channel_id,
-        inputs: BoundedInputs::from(utxo.id()).into(),
-        outputs: Outputs::new([utxo.note]),
-    };
-    let inscribe = inscribe_op(channel_id, MsgId::root(), b"withdraw");
-    let bundle = unverified_tx_with_ops(vec![
-        Op::ChannelTransfer(transfer_op),
-        Op::ChannelWithdraw(withdraw_op),
-        Op::ChannelInscribe(inscribe.clone()),
-    ]);
-    let bundle_hash = bundle.hash();
-    let state = sequencer.state.as_mut().unwrap();
-    track_pending_tx(state, bundle, channel_id).unwrap();
-    state.stamp_funding(&bundle_hash, Slot::from(0), Some(MantleTxBuilder::new()));
-    state.mark_pending_inscription_posted(&bundle_hash);
-    sequencer.last_msg_id = inscribe.id();
-    let silent = || BlockEventResult {
-        finalized_items: Vec::new(),
-        channel_update: None,
-        view_before: ViewBefore::new(&[], HashSet::new()),
-        deposits: Vec::new(),
-    };
-
-    // Inside the window the bundle is kept: the deposit may come back.
-    sequencer.lib_slot = Slot::from(window / 2);
-    let (update, ..) = sequencer.apply_block_result(silent());
-    assert!(
-        matches!(update, ChannelUpdate::Extension { .. }),
-        "kept: {update:?}"
-    );
-    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 1);
-    assert!(
-        sequencer
-            .state
-            .as_ref()
-            .unwrap()
-            .refund_candidates(
-                header_id(1),
-                Slot::from(window * 2),
-                window,
-                usize::MAX,
-                channel_id
-            )
-            .is_empty(),
-        "a dead-input bundle is never re-funded"
-    );
-
-    // Past it, the bundle expires and is reported orphaned.
-    sequencer.lib_slot = Slot::from(window * 2);
-    let (update, ..) = sequencer.apply_block_result(silent());
-    let ChannelUpdate::Conflict { orphaned, .. } = update else {
-        panic!("the dead bundle must be reported orphaned, got {update:?}")
-    };
-    assert_eq!(
-        orphaned
-            .iter()
-            .map(ChannelUpdateTx::tx_hash)
-            .collect::<Vec<_>>(),
-        vec![bundle_hash]
-    );
-    assert!(matches!(orphaned[0], ChannelUpdateTx::AtomicWithdraw(_)));
-    assert_eq!(sequencer.state.as_ref().unwrap().pending_publish_count(), 0);
-    assert_eq!(
-        sequencer.last_msg_id,
-        MsgId::root(),
-        "the publish parent falls back to the channel tip"
-    );
-}
-
 /// A pending entry whose parent is neither the channel tip nor another
 /// pending entry is shed on a block that moves no message. Restored from a
 /// checkpoint after the block taking its parent finalized, such an entry is
@@ -2999,86 +2895,6 @@ async fn channel_config_rejects_multi_sig_threshold() {
     );
 }
 
-/// A bundle carries its preparer's inscription signature, and the ledger
-/// only accepts an inscription from the turn holder. Submitting another
-/// sequencer's bundle through this runtime would post it in *our* turn
-/// under *their* signature — unlandable. Reject at submit instead.
-#[tokio::test]
-async fn submit_atomic_bundle_rejects_a_bundle_prepared_by_another_sequencer() {
-    use lb_core::{
-        mantle::{
-            ledger::{BoundedInputs, NoteId},
-            transactions::MantleTxBuilder,
-        },
-        proofs::channel_multi_sig_proof::IndexedSignatures,
-    };
-    use lb_groth16::Fr;
-
-    use super::super::types::{PreparedAtomicBundle, PreparedBundleKind};
-
-    let own_key = Ed25519Key::from_bytes(&[7; 32]);
-    let peer_key = Ed25519Key::from_bytes(&[8; 32]);
-    let channel = ChannelState {
-        accredited_keys: UnverifiedChannelKeys::new_unchecked(vec![
-            own_key.public_key().into_unverified(),
-            peer_key.public_key().into_unverified(),
-        ])
-        .into(),
-        transfer_threshold: 2,
-        ..single_key_channel_state()
-    };
-    let mut sequencer = ready_sequencer_with_channel(Some(channel), own_key.clone()).await;
-
-    let sign_payload = vec![0xab; 32];
-    let bundle_by = |preparer: &Ed25519Key| PreparedAtomicBundle {
-        tx: Ops::new(FORK_DIGEST, TxList::new_unchecked(Vec::new())),
-        transfer_proof: None,
-        pre_fund: MantleTxBuilder::new(),
-        inscribe_sig: preparer.sign_payload(&sign_payload),
-        parent: MsgId::root(),
-        msg_id: MsgId::root(),
-        inscribe: Inscription::new_unchecked(b"pin".to_vec()),
-        signer: preparer.public_key(),
-        kind: PreparedBundleKind::PinDeposit {
-            consumed_notes: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
-            outputs: Outputs::empty(),
-        },
-        sign_payload: sign_payload.clone(),
-        accredited_keys: vec![
-            own_key.public_key().into_unverified(),
-            peer_key.public_key().into_unverified(),
-        ],
-        signing_threshold: 2,
-    };
-
-    // Prepared by the peer: refused before anything is tracked.
-    let error = sequencer
-        .handle()
-        .submit_atomic_bundle(bundle_by(&peer_key), IndexedSignatures::empty())
-        .expect_err("another sequencer's bundle must be refused");
-    assert!(
-        matches!(&error, Error::InvalidMultiSig(msg) if msg.contains("another sequencer")),
-        "unexpected error: {error}"
-    );
-    assert!(
-        sequencer
-            .checkpoint()
-            .is_none_or(|checkpoint| checkpoint.pending_txs.is_empty()),
-        "refused bundle must not be tracked"
-    );
-
-    // Prepared by us: passes the ownership check and fails later, on the
-    // (empty) multi-sig set — proving the check above is what fired.
-    let error = sequencer
-        .handle()
-        .submit_atomic_bundle(bundle_by(&own_key), IndexedSignatures::empty())
-        .expect_err("empty signature set under 2-of-2 must be refused");
-    assert!(
-        matches!(&error, Error::InvalidMultiSig(msg) if !msg.contains("another sequencer")),
-        "unexpected error: {error}"
-    );
-}
-
 fn config_op_of(tx: &SignedOps<Unverified, StandardMode>) -> ChannelConfigOp {
     tx.op_refs()
         .iter()
@@ -3133,160 +2949,50 @@ async fn a_second_config_on_a_pending_config_position_is_refused() {
     );
 }
 
-/// The multi-sig prepare paths, driven through the handle against a channel
-/// holding one deposited note.
-mod prepared_bundles {
-    use lb_core::{events::DepositNote, mantle::NoteId};
-    use lb_groth16::Fr;
-    use lb_key_management_system_service::keys::ZkPublicKey;
-
-    use super::*;
-    use crate::{
-        sequencer::{PreparedAtomicBundle, WithdrawArg, WithdrawInputs, sign_inspected},
-        test_support::deposit_event,
+/// A prepared config submitted with a signature the ledger would refuse is
+/// rejected at submit, not parked in the pending set until it expires.
+#[tokio::test]
+async fn submit_channel_config_refuses_a_signature_that_does_not_verify() {
+    let own_key = Ed25519Key::from_bytes(&[7; 32]);
+    let outsider = Ed25519Key::from_bytes(&[9; 32]);
+    let channel = ChannelState {
+        accredited_keys: UnverifiedChannelKeys::new_unchecked(vec![
+            own_key.public_key().into_unverified(),
+        ])
+        .into(),
+        ..single_key_channel_state()
     };
+    let mut sequencer = ready_sequencer_with_channel(Some(channel), own_key.clone()).await;
+    let prepared = sequencer
+        .handle()
+        .prepare_channel_config(
+            VerifiedChannelKeys::new_unchecked(vec![own_key.public_key()]),
+            SlotTimeframe::from(0u32),
+            SlotTimeout::from(0u32),
+            1,
+            1,
+        )
+        .await
+        .expect("prepare builds the config tx");
 
-    fn channel_id() -> ChannelId {
-        ChannelId::from([7; 32])
-    }
+    let forged = IndexedSignatures::try_from_iter([IndexedSignature::new(
+        0,
+        outsider.sign_payload(&prepared.sign_payload),
+    )
+    .into()])
+    .unwrap();
+    let refused = sequencer
+        .handle()
+        .submit_channel_config(prepared.clone(), forged);
+    assert!(
+        matches!(&refused, Err(Error::InvalidMultiSig(msg)) if msg.contains("index 0 does not verify")),
+        "{refused:?}"
+    );
 
-    /// The channel's one accredited key, which also runs the sequencer.
-    fn accredited_key() -> Ed25519Key {
-        Ed25519Key::from_bytes(&[0; 32])
-    }
-
-    fn deposited_note() -> DepositNote {
-        DepositNote {
-            note_id: NoteId::from(Fr::from(1001u64)),
-            value: 50,
-            pk: ZkPublicKey::from(Fr::from(7u64)),
-        }
-    }
-
-    /// A ready sequencer whose channel holds `deposited_note`, deposited in a
-    /// finalized genesis block.
-    async fn ready_sequencer_with_deposited_note() -> ZoneSequencer<MockNode> {
-        let sequencer_key = accredited_key();
-        let genesis_tx = unverified_tx_with_ops(vec![Op::ChannelInscribe(InscriptionOp {
-            channel_id: channel_id(),
-            parent: MsgId::root(),
-            inscription: Inscription::new_unchecked(Vec::new()),
-            signer: sequencer_key.public_key().into_unverified(),
-        })]);
-        let deposit = DepositOp {
-            channel_id: channel_id(),
-            inputs: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
-            metadata: Metadata::new_unchecked(vec![1u8]),
-        };
-        let deposit_tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(deposit.clone())]);
-        let genesis_block = api_block(1, 0, 0, vec![genesis_tx, deposit_tx.clone()]);
-        let live_block = api_block(2, 1, 1, Vec::new());
-        let note = deposited_note();
-
-        let node = MockNode {
-            lib: genesis_block.header.id,
-            lib_slot: genesis_block.header.slot,
-            tip: genesis_block.header.id,
-            scripts: scripts(vec![StreamScript {
-                events: vec![live_event(&live_block)],
-                then: StreamEnd::Hang,
-            }]),
-            immutable: vec![genesis_block.clone()],
-            events: HashMap::from([(
-                genesis_block.header.id,
-                deposit_event(&deposit_tx, &deposit, note.value, vec![note]),
-            )]),
-            ..MockNode::default()
-        };
-        let mut sequencer =
-            ZoneSequencer::init(channel_id(), sequencer_key, node, funding_config(), None);
-        loop {
-            if matches!(sequencer.next_event().await, Event::Ready) {
-                break;
-            }
-        }
-        sequencer
-    }
-
-    /// The payload is the hash of `prepared.tx()`: the accredited key signs
-    /// it, and refuses a payload for other ops.
-    fn assert_signs_only_the_hash_of_its_ops(prepared: &PreparedAtomicBundle) {
-        assert_eq!(
-            prepared.sign_payload,
-            prepared.tx().hash().as_signing_bytes().to_vec()
-        );
-        prepared
-            .sign_with(&accredited_key())
-            .expect("the payload is the hash of the ops");
-        assert!(matches!(
-            sign_inspected(
-                &accredited_key(),
-                &prepared.accredited_keys,
-                prepared.tx(),
-                &[0xab; 32]
-            ),
-            Err(Error::Network(_))
-        ));
-    }
-
-    /// A pin deposit carries the inscription and the transfer re-creating the
-    /// pinned note.
-    #[tokio::test]
-    async fn prepared_pin_deposit_signs_the_hash_of_its_ops() {
-        let note = deposited_note();
-        let mut sequencer = ready_sequencer_with_deposited_note().await;
-
-        let prepared = sequencer
-            .handle()
-            .prepare_pin_deposit(
-                Inscription::new_unchecked(b"pin".to_vec()),
-                vec![note.note_id],
-            )
-            .await
-            .expect("the deposited note is tracked");
-
-        let ops: Vec<&Op> = prepared.tx().iter().collect();
-        assert!(matches!(ops[0], Op::ChannelInscribe(op) if op.channel_id == channel_id()));
-        assert!(matches!(
-            ops[1],
-            Op::ChannelTransfer(op)
-                if op.inputs.iter().copied().eq([note.note_id])
-                    && op.outputs.iter().map(|n| (n.value, n.pk)).eq([(note.value, note.pk)])
-        ));
-        assert_eq!(ops.len(), 2);
-        assert_signs_only_the_hash_of_its_ops(&prepared);
-    }
-
-    /// An atomic withdraw carries the inscription, the transfer paying the
-    /// recipient and the withdraw.
-    #[tokio::test]
-    async fn prepared_atomic_withdraw_signs_the_hash_of_its_ops() {
-        let note = deposited_note();
-        let mut sequencer = ready_sequencer_with_deposited_note().await;
-
-        let recipient = Note::new(20, ZkPublicKey::from(Fr::from(9u64)));
-        let prepared = sequencer
-            .handle()
-            .prepare_atomic_withdraw(
-                Inscription::new_unchecked(b"withdraw".to_vec()),
-                vec![WithdrawArg {
-                    outputs: Outputs::try_new(vec![recipient]).unwrap(),
-                }],
-                WithdrawInputs::Auto,
-            )
-            .await
-            .expect("the deposited note covers the withdraw");
-
-        let ops: Vec<&Op> = prepared.tx().iter().collect();
-        assert!(matches!(ops[0], Op::ChannelInscribe(op) if op.channel_id == channel_id()));
-        assert!(matches!(
-            ops[1],
-            Op::ChannelTransfer(op)
-                if op.inputs.iter().copied().eq([note.note_id])
-                    && op.outputs.iter().any(|n| (n.value, n.pk) == (recipient.value, recipient.pk))
-        ));
-        assert!(matches!(ops[2], Op::ChannelWithdraw(op) if op.channel_id == channel_id()));
-        assert_eq!(ops.len(), 3);
-        assert_signs_only_the_hash_of_its_ops(&prepared);
-    }
+    let own =
+        IndexedSignatures::try_from_iter([prepared.sign_with(&own_key).unwrap().into()]).unwrap();
+    sequencer
+        .handle()
+        .submit_channel_config(prepared, own)
+        .expect("the accredited key's signature is accepted");
 }

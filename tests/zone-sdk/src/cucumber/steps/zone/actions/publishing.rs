@@ -49,7 +49,7 @@ pub(in super::super) async fn publish_zone_messages(
 
             ensure_zone_messages_included(
                 &node,
-                &[(channel_id, result.tx.inscription().this_msg)],
+                &[(channel_id, result.tx.this_msg)],
                 Duration::from_mins(3),
             )
             .await

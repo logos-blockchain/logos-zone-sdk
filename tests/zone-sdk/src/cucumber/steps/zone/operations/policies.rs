@@ -65,7 +65,7 @@ pub fn start_sorted_conflict_policy(
 }
 
 /// Inline policy: republish orphaned inscriptions not already back on the
-/// canonical chain. Plain inscriptions only — bundles re-prepare themselves.
+/// canonical chain. Plain inscriptions only.
 /// Assumes unique payloads; for repeating payloads see
 /// [`RepublishLineagePolicy`].
 ///
@@ -216,8 +216,7 @@ where
                 for payload in self.planned.clone() {
                     match sequencer.handle().publish(payload).await {
                         Ok((result, _checkpoint)) => {
-                            self.lineage
-                                .record_publish(result.tx.inscription().this_msg);
+                            self.lineage.record_publish(result.tx.this_msg);
                         }
                         Err(error) => warn!(%error, "Failed to publish planned zone payload"),
                     }
@@ -243,7 +242,7 @@ where
                     match sequencer.handle().publish(info.payload.clone()).await {
                         Ok((result, _checkpoint)) => {
                             self.lineage
-                                .record_republish(info.this_msg, result.tx.inscription().this_msg);
+                                .record_republish(info.this_msg, result.tx.this_msg);
                         }
                         Err(error) => warn!(%error, "Failed to re-publish orphaned zone payload"),
                     }
@@ -286,10 +285,7 @@ where
                 .iter()
                 .filter_map(|o| match o {
                     ChannelUpdateTx::Inscription(i) => Some(i.clone()),
-                    ChannelUpdateTx::AtomicWithdraw(_)
-                    | ChannelUpdateTx::PinDeposit(_)
-                    | ChannelUpdateTx::Custom(_)
-                    | ChannelUpdateTx::Config(_) => None,
+                    ChannelUpdateTx::Custom(_) | ChannelUpdateTx::Config(_) => None,
                 })
                 .collect();
             for info in orphaned_inscriptions {
@@ -352,10 +348,7 @@ where
             .iter()
             .filter_map(|o| match o {
                 ChannelUpdateTx::Inscription(i) => Some(i),
-                ChannelUpdateTx::AtomicWithdraw(_)
-                | ChannelUpdateTx::PinDeposit(_)
-                | ChannelUpdateTx::Custom(_)
-                | ChannelUpdateTx::Config(_) => None,
+                ChannelUpdateTx::Custom(_) | ChannelUpdateTx::Config(_) => None,
             })
             .collect();
 

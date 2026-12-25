@@ -19,10 +19,7 @@ use lb_core::{
 };
 use rpds::{HashTrieMapSync, HashTrieSetSync, ListSync};
 
-use super::types::{
-    AtomicWithdrawInfo, ChannelNote, ChannelWalletView, DepositInfo, InscriptionInfo,
-    PinDepositInfo,
-};
+use super::types::{ChannelNote, ChannelWalletView, DepositInfo, InscriptionInfo};
 
 type NoteSet = HashTrieMapSync<NoteId, ChannelNote>;
 pub type SafeSet = HashTrieSetSync<TxHash>;
@@ -173,21 +170,16 @@ pub struct BlockChannelTx {
 pub enum ChannelTxKind {
     /// `publish` shape: a single inscription.
     Inscription(InscriptionInfo),
-    /// `publish_atomic_withdraw` shape: an inscription + its withdraws.
-    AtomicWithdraw(AtomicWithdrawInfo),
-    /// `publish_pin_deposit` shape: an inscription + a transfer
-    /// consuming an observed deposited note.
-    PinDeposit(PinDepositInfo),
     /// A pure `channel_config` tx: a single config on the config lineage
     /// (`this_msg` = config id, `parent_msg` = config parent), which does not
     /// advance the message tip.
     Config(InscriptionInfo),
-    /// A shape the SDK cannot produce (bundled deposits, multi-inscribe,
-    /// custom-built txs). Updates hand the tx back whole to the caller's own
-    /// recovery logic, along with its inscriptions in op order
-    /// (`message_entries`) and any `ChannelConfig` ops it carries
-    /// (`config_entries`), which sit on the separate config lineage and never
-    /// advance the message tip.
+    /// A shape the SDK cannot produce (an inscription bundled with other
+    /// channel ops, multi-inscribe, custom-built txs). Updates hand the tx
+    /// back whole to the caller's own recovery logic, along with its
+    /// inscriptions in op order (`message_entries`) and any `ChannelConfig`
+    /// ops it carries (`config_entries`), which sit on the separate config
+    /// lineage and never advance the message tip.
     Custom {
         message_entries: Vec<InscriptionInfo>,
         config_entries: Vec<InscriptionInfo>,
@@ -204,8 +196,6 @@ impl BlockChannelTx {
     pub fn infos(&self) -> &[InscriptionInfo] {
         match &self.kind {
             ChannelTxKind::Inscription(i) => std::slice::from_ref(i),
-            ChannelTxKind::AtomicWithdraw(a) => std::slice::from_ref(&a.inscription),
-            ChannelTxKind::PinDeposit(a) => std::slice::from_ref(&a.inscription),
             ChannelTxKind::Config(_) => &[],
             ChannelTxKind::Custom {
                 message_entries, ..
@@ -215,15 +205,12 @@ impl BlockChannelTx {
 
     /// The `ChannelConfig` entries this tx carries, in op order. These are on
     /// the config lineage (`this_msg` = config id, `parent_msg` = config
-    /// parent) and do not advance the message tip. The clean
-    /// `Inscription`/`AtomicWithdraw` shapes carry none; a pure config is a
-    /// [`ChannelTxKind::Config`]; mixed/unknown configs ride in
-    /// [`ChannelTxKind::Custom`].
+    /// parent) and do not advance the message tip. The clean `Inscription`
+    /// shape carries none; a pure config is a [`ChannelTxKind::Config`];
+    /// mixed/unknown configs ride in [`ChannelTxKind::Custom`].
     pub fn config_entries(&self) -> &[InscriptionInfo] {
         match &self.kind {
-            ChannelTxKind::Inscription(_)
-            | ChannelTxKind::AtomicWithdraw(_)
-            | ChannelTxKind::PinDeposit(_) => &[],
+            ChannelTxKind::Inscription(_) => &[],
             ChannelTxKind::Config(c) => std::slice::from_ref(c),
             ChannelTxKind::Custom { config_entries, .. } => config_entries,
         }

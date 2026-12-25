@@ -6,10 +6,7 @@ use std::{
 use lb_core::{
     mantle::{
         Utxo, Value,
-        ops::channel::{
-            ChannelId, MsgId, deposit::DepositOp, inscribe::Inscription,
-            withdraw::ChannelWithdrawOp,
-        },
+        ops::channel::{ChannelId, MsgId, deposit::DepositOp, inscribe::Inscription},
     },
     proofs::channel_multi_sig_proof::IndexedSignatures,
 };
@@ -99,7 +96,6 @@ pub struct ZoneState {
     /// later channel split transfer can spend them without waiting on the
     /// indexer.
     deposit_channel_notes: HashMap<String, Vec<Utxo>>,
-    submitted_withdraws: HashMap<String, ChannelWithdrawOp>,
     account_balances: HashMap<String, i64>,
     published_order: Vec<String>,
     saved_checkpoints: HashMap<String, SequencerCheckpoint>,
@@ -307,23 +303,6 @@ impl ZoneState {
             .get(alias)
             .ok_or(StepError::LogicalError {
                 message: format!("Zone deposit alias '{alias}' not found"),
-            })
-    }
-
-    pub fn remember_submitted_withdraw(&mut self, alias: String, withdraw: ChannelWithdrawOp) {
-        self.submitted_withdraws.insert(alias, withdraw);
-    }
-
-    pub fn resolve_submitted_withdraw(
-        &self,
-        alias: impl AsRef<str>,
-    ) -> Result<&ChannelWithdrawOp, StepError> {
-        let alias = alias.as_ref();
-
-        self.submitted_withdraws
-            .get(alias)
-            .ok_or(StepError::LogicalError {
-                message: format!("Zone withdraw alias '{alias}' not found"),
             })
     }
 
@@ -697,11 +676,10 @@ impl ZoneState {
         let running = self.runtimes.len();
         let published = self.published_messages.len();
         let deposits = self.submitted_deposits.len();
-        let withdraws = self.submitted_withdraws.len();
         let checkpoints = self.saved_checkpoints.len();
 
         format!(
-            "node={node_name}, sequencers={sequencers}, running={running}, published={published}, deposits={deposits}, withdraws={withdraws}, checkpoints={checkpoints}"
+            "node={node_name}, sequencers={sequencers}, running={running}, published={published}, deposits={deposits}, checkpoints={checkpoints}"
         )
     }
 
@@ -724,7 +702,6 @@ impl ZoneState {
         self.published_messages.clear();
         self.submitted_deposits.clear();
         self.deposit_channel_notes.clear();
-        self.submitted_withdraws.clear();
         self.account_balances.clear();
         self.published_order.clear();
         self.saved_checkpoints.clear();

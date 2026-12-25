@@ -21,10 +21,9 @@ use std::{
 use lb_core::mantle::ops::channel::MsgId;
 pub use lb_core::mantle::transactions::hash::TxHash;
 pub use lb_zone_sdk::sequencer::{
-    AtomicWithdrawInfo, ChannelUpdate, ChannelUpdateTx, DepositInfo, Error, Event, FinalizedOp,
-    FinalizedTx, FundingConfig, IndexedSignature, InscriptionInfo, PendingTx, PreparedAtomicBundle,
-    PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
-    SequencerClient, SequencerConfig, TurnNotification, WithdrawArg, WithdrawInfo, WithdrawInputs,
+    ChannelUpdate, ChannelUpdateTx, DepositInfo, Error, Event, FinalizedOp, FinalizedTx,
+    FundingConfig, IndexedSignature, InscriptionInfo, PreparedChannelConfig, PublishResult,
+    SequencerChannelView, SequencerCheckpoint, SequencerClient, SequencerConfig, TurnNotification,
 };
 use lb_zone_sdk::{adapter, sequencer::ZoneSequencer};
 use tokio::{

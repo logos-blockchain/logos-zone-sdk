@@ -12,7 +12,7 @@ Two directions:
 - **Deposit** (Blockchain -> Zone). A user deposits notes into a channel via [`ChannelDeposit`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#80b261aa09df8353814a81efe0fbd8ed). Each deposited note is re-created as a channel note. The zone sequencer observes the finalized deposit and credits the user inside the zone according to `ChannelDeposit.metadata`.
 - **Withdraw** (Zone -> Blockchain). The zone sequencer submits a `ChannelTransfer` that moves channel notes to the recipients, together with a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#cd7261aa09df83dd98b3017dafc37e87) that releases the recipients' notes, both signed by [`ChannelState.transfer_threshold`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca) accredited keys. The released notes become regular notes on the Blockchain, owned by the recipients' keys.
 
-The Zone SDK is the client library for *zone-side* code: sequencers issuing withdraws and observing deposits, indexers replaying the message log.
+The Zone SDK is the client library for *zone-side* code: sequencers observing deposits, tracking the channel's notes and submitting withdraws, indexers replaying the message log.
 
 
 ## Creating a channel
@@ -44,8 +44,6 @@ let node = NodeHttpClient::new(
 // and proves the fee transfer; the secret key never leaves it.
 let funding = FundingConfig {
     funding_pk,
-    // Where an atomic withdraw's change goes; `None` sends it to `funding_pk`.
-    change_pk: None,
     max_tx_fee: 1_000_000.into(),
     priority_fee_percent: FundingConfig::DEFAULT_PRIORITY_FEE_PERCENT,
 };
@@ -125,37 +123,13 @@ if let Event::BlocksProcessed { finalized, .. } = event {
 }
 ```
 
-### Observing before finality: pinning
+### Observing before finality
 
-`Event::BlocksProcessed` also carries `deposits`, the channel deposits observed in the block just processed, as `DepositInfo` with the deposit's `op_id`, `amount`, `metadata` and the channel notes it created. These are observations, not part of the channel view.
+`Event::BlocksProcessed` also carries `deposits`, the channel deposits observed in the block just processed, as `DepositInfo` with the deposit's `op_id`, `amount`, `metadata` and the channel notes it created. These are observations, not part of the channel view: a branch change can surface the same deposit again or reorg it out, so reconcile them against the finalized deposits above before crediting anything irreversibly.
 
-To credit a deposit before finality, **pin** it with `publish_pin_deposit(inscription, consumed_notes)`: an inscription bundled with a channel transfer that consumes the deposit's notes, so it can only land on a branch where the deposit exists. If the deposit is not on the current branch the call returns `Error::Network` and nothing is posted; pin it again on a later event. The pin surfaces as `ChannelUpdateTx::PinDeposit` in `adopted`, and in `orphaned` if it is shed, in which case pin again.
+### The channel's notes
 
-```rust
-use lb_zone_sdk::sequencer::{ChannelUpdateTx, Error, Event};
-
-if let Event::BlocksProcessed { channel_update, deposits, .. } = event {
-    observed.extend(deposits.iter().cloned());
-    for tx in channel_update.orphaned() {
-        if let ChannelUpdateTx::PinDeposit(info) = tx {
-            pinned.remove(&deposit_of(info));
-        }
-    }
-    for deposit in &observed {
-        if pinned.contains(&deposit.op_id) {
-            continue;
-        }
-        let notes = deposit.notes.iter().map(|note| note.note_id).collect();
-        match sequencer.handle().publish_pin_deposit(pin_payload_for(deposit), notes).await {
-            Ok(_) => { pinned.insert(deposit.op_id); }
-            Err(Error::Network(_)) => {} // not on this branch right now
-            Err(e) => return Err(e),
-        }
-    }
-}
-```
-
-`DepositLifecyclePolicy` in `tests/src/cucumber/steps/zone/operations/deposit_policy.rs` is the reference implementation.
+The SDK tracks the channel notes the deposits create and the transfers and withdraws consume. `sequencer.channel_wallet()` (and `client.channel_wallet()` from outside the drive loop) returns a `ChannelWalletView`: the `finalized` notes, as of LIB, and the `unfinalized` notes added on the branch the sequencer follows. Each `ChannelNote` carries its `note_id`, `value`, `pk` and the slot it was created in. The finalized set is part of the `SequencerCheckpoint`, so a restored sequencer has it without replaying history.
 
 
 ## Withdrawals: Zone -> Blockchain
@@ -165,76 +139,19 @@ A withdraw is initiated *inside the zone* and lands on-chain as two signed opera
 - a `ChannelTransfer` that spends channel notes covering the amount and creates the recipients' notes, plus any change, as new channel notes;
 - a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#5de261aa09df8321b05401f2e8dea08b) that names the recipients' notes by id and releases them, so they stay on-chain as regular notes owned by the recipients' keys.
 
-Each of the two carries a `ChannelMultiSigProof` with `ChannelState.transfer_threshold` signatures, at most one per accredited-key index.
+Each of the two carries a `ChannelMultiSigProof` with `ChannelState.transfer_threshold` signatures, at most one per accredited-key index. Because the inscription, the transfer and the withdraw share one transaction, they adopt/orphan/finalize as a unit — the zone block recording the withdraw and the on-chain debit cannot drift apart.
 
-### Single-sequencer zones
+### Building a withdraw
 
-Currently, the Zone SDK supports the bundled withdrawal API only for single-sequencer zones (`ChannelState.transfer_threshold == 1`). You describe *what* to withdraw via a `WithdrawArg` — just the recipient `Outputs` — and which channel notes pay for it via `WithdrawInputs`: `WithdrawInputs::Auto` lets the SDK pick covering notes from the channel notes it tracks, while `WithdrawInputs::Explicit` names the exact notes, e.g. chosen from `sequencer.channel_wallet()`. The SDK fills in the `channel_id` and signs with this sequencer's accredited key, found in cached channel state.
-
-```rust
-use lb_core::mantle::{Note, ledger::Outputs};
-use lb_zone_sdk::sequencer::{WithdrawArg, WithdrawInputs};
-
-let withdraw = WithdrawArg {
-    outputs: Outputs::new([Note::new(50, recipient_pk)]),
-};
-
-// Inside the drive task: submit the inscription bundled with the withdraw.
-let (result, checkpoint) = sequencer
-    .handle()
-    .publish_atomic_withdraw(
-        inscription_payload, // the zone block this withdraw goes with
-        vec![withdraw],
-        WithdrawInputs::Auto,
-    )
-    .await?;
-```
-
-Because the inscription, the transfer and the withdraw share one transaction, they adopt/orphan/finalize as a unit — the zone block recording the withdraw and the on-chain debit cannot drift apart.
-
-#### Observing the result
-
-`publish_atomic_withdraw` returns the `PublishResult` as soon as the bundle is queued. For a single-sig bundle, `PublishResult.tx` is a `PendingTx::AtomicWithdraw(AtomicWithdrawInfo)` carrying the inscription, the bundled withdraw ops and the recipient `outputs`. Persist it immediately as your outbox.
-
-The same tx later resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes. Because it's a bundle, the inscription, the channel transfer and the withdraw all appear in the same `tx.ops` — match the inscription's `this_msg` against your outbox and iterate the ops. Key the outbox on the message id, not the `tx_hash`: a tx that stays unmined past `stale_refund_slots` is re-funded and re-signed under a new hash, with the same message id, and nothing reports the change. The message id survives only that re-funding. A bundle you re-issue yourself after an orphan report chains on the parent of that moment, so it is a new message with a new id as well as a new hash.
-
-```rust
-use lb_zone_sdk::sequencer::{Event, FinalizedOp};
-
-if let Event::BlocksProcessed { finalized, .. } = event {
-    for tx in finalized {
-        for op in tx.ops {
-            match op {
-                FinalizedOp::Inscription(info) => {
-                    // The zone block carried with the withdraw.
-                    println!("Inscribed {:?} in tx {:?}", info.this_msg, info.tx_hash);
-                }
-                FinalizedOp::ChannelTransfer(transfer) => {
-                    // The channel notes moved to the recipients.
-                    println!("Transferred {:?} in tx {:?}", transfer.op, transfer.tx_hash);
-                }
-                FinalizedOp::Withdraw(withdrawal) => {
-                    // The recipients' notes released from the channel.
-                    println!("Withdrawn {:?} in tx {:?}", withdrawal.op, withdrawal.tx_hash);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-```
-
-### Multi-sequencer zones
-
-When `transfer_threshold > 1`, no single sequencer can authorize a withdraw alone. The Zone SDK exposes the lower-level building blocks for threshold coordination, and the proposing sequencer builds the `ChannelTransferOp` and `ChannelWithdrawOp` itself (instead of a `WithdrawArg`), since `publish_atomic_withdraw` signs with the local key only.
+The sequencer builds the `ChannelTransferOp` and `ChannelWithdrawOp` itself, from the channel notes it tracks, and the Zone SDK provides the building blocks around them:
 
 - `handle.prepare_tx(ops, inscription)` — build the unsigned `Ops` for arbitrary `ops` (including `ChannelTransfer` and `ChannelWithdraw`), with the inscription appended last, and return it plus this sequencer's own signature.
 - `handle.sign_tx(&tx)` — sign a transaction prepared elsewhere, e.g. one proposed by another committee member.
-- `handle.submit_signed_tx(signed_tx, msg_id)` — submit once the committee has gathered `ChannelState.transfer_threshold` signatures.
+- `handle.submit_signed_tx(signed_tx, msg_id)` — submit once `ChannelState.transfer_threshold` signatures are gathered.
 
-The committee transport (how proposals and signatures are exchanged) is outside the Zone SDK's scope.
+With `transfer_threshold == 1` the proposing sequencer's own signature is the whole proof. Above that, no single sequencer can authorize a withdraw alone, and the committee transport (how proposals and signatures are exchanged) is outside the Zone SDK's scope.
 
-The proposing sequencer needs its own accredited-key index, surfaced on the sequencer's channel-view watch, and the channel notes that pay for the withdraw, e.g. chosen from `sequencer.channel_wallet()`:
+The proposing sequencer needs its own accredited-key index, surfaced on the sequencer's channel-view watch, and the channel notes that pay for the withdraw, chosen from `sequencer.channel_wallet()`:
 
 ```rust
 use lb_core::mantle::{
@@ -306,32 +223,36 @@ let (result, checkpoint) = sequencer
 
 #### Observing the result
 
-`submit_signed_tx` returns the `PublishResult` synchronously. Unlike the single-sig flow, the SDK treats the caller-built tx as opaque, so `PublishResult.tx` is `PendingTx::Inscription(InscriptionInfo)` regardless of the underlying ops — the bundle structure is not reconstructed in the result. Persist it as your outbox. The SDK never re-funds a caller-built tx: one that stays unmined past `stale_refund_slots` is dropped and reported in `channel_update.orphaned()` under the `tx_hash` you submitted, so that hash is a stable key here. A retry you prepare afterwards chains on the parent of that moment and is a new message, with a new `this_msg` and a new hash, that your outbox has to associate with the original intent itself.
+`submit_signed_tx` returns the `PublishResult` synchronously. The SDK treats the caller-built tx as opaque, so `PublishResult.tx` is an `InscriptionInfo` regardless of the underlying ops. Persist it as your outbox. The SDK never re-funds a caller-built tx: one that stays unmined past `stale_refund_slots` is dropped and reported in `channel_update.orphaned()` under the `tx_hash` you submitted, so that hash is a stable key here. A retry you prepare afterwards chains on the parent of that moment and is a new message, with a new `this_msg` and a new hash, that your outbox has to associate with the original intent itself.
 
-The finalization pattern is the same as in the single-sig case: `Event::BlocksProcessed.finalized` carries the bundle's `FinalizedOp::ChannelTransfer`, `FinalizedOp::Withdraw` and `FinalizedOp::Inscription` in one `tx.ops`. Match by `this_msg` and iterate the ops as shown above.
-
-### Reorgs and republish
-
-If a withdraw submitted via `publish_atomic_withdraw` has its parent inscription orphaned by a chain reorg, the SDK reports it via the `channel_update` field of `Event::BlocksProcessed`: the update is a `ChannelUpdate::Conflict` and the abandoned tx is in its `orphaned` list, reachable through `channel_update.orphaned()`. The original signed transaction is no longer valid. The consumer decides whether to republish — re-call `publish_atomic_withdraw` with the same inscription payload and a `WithdrawArg` rebuilt from the bundle's `outputs`; the SDK refills the inscription parent and picks covering channel notes again from current on-chain state.
+The same tx later resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes: `FinalizedOp::ChannelTransfer`, `FinalizedOp::Withdraw` and `FinalizedOp::Inscription` appear in one `tx.ops`. Match the inscription's `this_msg` against your outbox and iterate the ops.
 
 ```rust
-use lb_zone_sdk::sequencer::{ChannelUpdateTx, Event, WithdrawArg, WithdrawInputs};
+use lb_zone_sdk::sequencer::{Event, FinalizedOp};
 
-if let Event::BlocksProcessed { channel_update, .. } = event {
-    for tx in channel_update.orphaned() {
-        if let ChannelUpdateTx::AtomicWithdraw(info) = tx {
-            let (result, checkpoint) = sequencer
-                .handle()
-                .publish_atomic_withdraw(
-                    info.inscription.payload.clone(),
-                    vec![WithdrawArg { outputs: info.outputs.clone() }],
-                    WithdrawInputs::Auto,
-                )
-                .await?;
-            // Persist `result` + `checkpoint` exactly as on the original publish.
+if let Event::BlocksProcessed { finalized, .. } = event {
+    for tx in finalized {
+        for op in tx.ops {
+            match op {
+                FinalizedOp::Inscription(info) => {
+                    // The zone block carried with the withdraw.
+                    println!("Inscribed {:?} in tx {:?}", info.this_msg, info.tx_hash);
+                }
+                FinalizedOp::ChannelTransfer(transfer) => {
+                    // The channel notes moved to the recipients.
+                    println!("Transferred {:?} in tx {:?}", transfer.op, transfer.tx_hash);
+                }
+                FinalizedOp::Withdraw(withdrawal) => {
+                    // The recipients' notes released from the channel.
+                    println!("Withdrawn {:?} in tx {:?}", withdrawal.op, withdrawal.tx_hash);
+                }
+                _ => {}
+            }
         }
     }
 }
 ```
 
-For multi-sig bundles the orphan event carries the same `ChannelUpdateTx::AtomicWithdraw` data — whether the bundle was mined and reorged out, or never mined and shed once its parent slot was consumed by a competing entry — but the SDK cannot re-sign the tx: recovery means re-running the `prepare_tx` → collect-signatures → `submit_signed_tx` flow against the fresh parent, with channel notes that are still unspent.
+### Reorgs and republish
+
+If a withdraw tx leaves the channel view — mined and reorged out, or never mined and shed once its parent slot was consumed by a competing entry — the SDK reports it via the `channel_update` field of `Event::BlocksProcessed`: the update is a `ChannelUpdate::Conflict` and the tx is in its `orphaned` list, reachable through `channel_update.orphaned()`, as `ChannelUpdateTx::Custom(signed_tx)`. The original signed transaction is no longer valid and the SDK cannot re-sign it: recovery means re-running the `prepare_tx` → collect-signatures → `submit_signed_tx` flow against the fresh parent, with channel notes that are still unspent.

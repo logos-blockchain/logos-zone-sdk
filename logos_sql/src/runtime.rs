@@ -631,7 +631,7 @@ impl Runtime {
             .map_err(|_| Error::InscriptionTooLarge)?;
 
         let (published, checkpoint) = sequencer.handle().publish(inscription).await?;
-        let this_msg = published.tx.inscription().this_msg;
+        let this_msg = published.tx.this_msg;
 
         tracing::trace!(
             target: TARGET,
@@ -1630,7 +1630,6 @@ mod tests {
             node,
             FundingConfig {
                 funding_pk: lb_groth16::Fr::from(1u64).into(),
-                change_pk: None,
                 max_tx_fee: u64::MAX.into(),
                 priority_fee_percent: FundingConfig::DEFAULT_PRIORITY_FEE_PERCENT,
             },

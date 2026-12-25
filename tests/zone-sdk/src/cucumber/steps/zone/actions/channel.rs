@@ -1,11 +1,11 @@
 use super::{
-    AtomicZoneDepositRequest, Duration, Ed25519Key, Inscription, Metadata, PublishDeadline,
-    PublishResult, SequencerCheckpoint, Step, StepError, StepResult, TxHash, Utxo,
-    VerifiedChannelKeys, WalletInfo, WalletReservedInputs, ZONE_CHANNEL_DEPOSIT_THRESHOLD,
-    ZONE_CHANNEL_WITHDRAW_THRESHOLD, ZoneDeposit, ZoneTestError, ZoneWorld, build_zone_deposit,
+    AtomicZoneDepositRequest, Duration, Ed25519Key, Inscription, Metadata, PublishResult,
+    SequencerCheckpoint, Step, StepError, StepResult, TxHash, Utxo, VerifiedChannelKeys,
+    WalletInfo, WalletReservedInputs, ZONE_CHANNEL_DEPOSIT_THRESHOLD,
+    ZONE_CHANNEL_WITHDRAW_THRESHOLD, ZoneDeposit, ZoneWorld, build_zone_deposit,
     build_zone_deposit_from_values, current_available_utxos_for_wallet, log_step_error,
-    make_inscription, publish_atomic_zone_withdraw, submit_atomic_zone_deposit,
-    submit_zone_channel_split, submit_zone_deposit, submit_zone_withdraw, timeout, zone_step_error,
+    make_inscription, submit_atomic_zone_deposit, submit_zone_channel_split, submit_zone_deposit,
+    timeout, zone_step_error,
 };
 
 pub(in super::super) async fn submit_zone_channel_config(
@@ -269,7 +269,7 @@ pub(in super::super) fn remember_published_zone_message(
         message_alias,
         payload,
         Some(result.tx_hash()),
-        Some(result.tx.inscription().this_msg),
+        Some(result.tx.this_msg),
         Some(sequencer_alias),
         checkpoint,
     );
@@ -504,115 +504,6 @@ pub(in super::super) async fn submit_atomic_zone_deposit_transaction(
     world
         .node
         .remember_submitted_transaction(transaction_alias, submission.publish.tx_hash());
-
-    Ok(())
-}
-
-pub(in super::super) async fn submit_zone_withdraw_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: &str,
-    transaction_alias: String,
-    message_alias: String,
-    amount: u64,
-) -> StepResult {
-    let wallet = log_step_error(step, resolve_zone_wallet(world, sequencer_alias))?;
-    let public_key = log_step_error(step, wallet.public_key())?;
-    let sequencer = log_step_error(step, world.zone.sequencer_client(sequencer_alias))?;
-    let inscription_data = make_inscription(&format!("Burn {amount}"));
-
-    let submission = submit_zone_withdraw(
-        sequencer,
-        world.zone.sequencer_channel_id(sequencer_alias)?,
-        public_key,
-        amount,
-        inscription_data.clone(),
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))?;
-
-    world
-        .zone
-        .remember_submitted_withdraw(transaction_alias.clone(), submission.withdraw);
-    remember_published_zone_message(
-        world,
-        sequencer_alias,
-        message_alias,
-        inscription_data,
-        &submission.publish,
-    );
-    world
-        .node
-        .remember_submitted_transaction(transaction_alias, submission.publish.tx_hash());
-
-    Ok(())
-}
-
-/// `withdraw_rows` carries one `(alias, outputs)` per `WithdrawArg`; each
-/// withdraw is remembered under its own alias for per-withdraw indexer
-/// assertions, and `bundle_alias` under the bundle's tx hash.
-pub(in super::super) async fn publish_atomic_zone_withdraw_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: &str,
-    bundle_alias: String,
-    message_alias: String,
-    withdraw_rows: Vec<(String, Vec<u64>)>,
-) -> StepResult {
-    let wallet = log_step_error(step, resolve_zone_wallet(world, sequencer_alias))?;
-    let public_key = log_step_error(step, wallet.public_key())?;
-    let total: u64 = withdraw_rows
-        .iter()
-        .flat_map(|(_, outputs)| outputs.iter())
-        .sum();
-    let inscription_data = make_inscription(&format!("Burn {total}"));
-    let outputs_per_arg: Vec<Vec<u64>> = withdraw_rows
-        .iter()
-        .map(|(_, outputs)| outputs.clone())
-        .collect();
-
-    let submission = {
-        let sequencer = log_step_error(step, world.zone.sequencer_client(sequencer_alias))?.clone();
-
-        publish_atomic_zone_withdraw(
-            &sequencer,
-            public_key,
-            outputs_per_arg,
-            inscription_data.clone(),
-            PublishDeadline::from_now(Duration::from_mins(3)),
-        )
-        .await
-        .map_err(|error| zone_step_error(step, &error))?
-    };
-
-    // A bundle carries a single `ChannelWithdrawOp` regardless of how many
-    // withdraw args were passed; every row alias resolves to that one op.
-    let [withdraw_op] = submission.withdraws.as_slice() else {
-        return Err(zone_step_error(
-            step,
-            &ZoneTestError::SubmitWithdraw {
-                message: format!(
-                    "atomic withdraw bundle produced {} withdraw ops, expected exactly 1",
-                    submission.withdraws.len(),
-                ),
-            },
-        ));
-    };
-    for (alias, _) in &withdraw_rows {
-        world
-            .zone
-            .remember_submitted_withdraw(alias.clone(), withdraw_op.clone());
-    }
-    remember_published_zone_message(
-        world,
-        sequencer_alias,
-        message_alias,
-        inscription_data,
-        &submission.publish,
-    );
-    world
-        .node
-        .remember_submitted_transaction(bundle_alias, submission.publish.tx_hash());
 
     Ok(())
 }

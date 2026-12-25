@@ -13,11 +13,10 @@ use std::{
 
 use lb_common_http_client::{ApiBlock, CommonHttpClient, Slot};
 use lb_core::{
-    crypto::Hash,
     mantle::{
         Note, Op, OpProof, Utxo, Value,
         gas::GasCost,
-        ledger::{Inputs, NoteId, Outputs, OutputsError},
+        ledger::{Inputs, Outputs, OutputsError},
         ops::{
             OpId as _,
             channel::{
@@ -25,7 +24,6 @@ use lb_core::{
                 channel_transfer::ChannelTransferOp,
                 deposit::{DepositOp, Metadata},
                 inscribe::{Inscription, InscriptionOp},
-                withdraw::ChannelWithdrawOp,
             },
             transfer::TransferOp,
         },
@@ -57,9 +55,8 @@ use tracing::warn;
 
 use super::runner::{
     self, ChannelUpdate, ChannelUpdateTx, Event, FinalizedOp, FinalizedTx, FundingConfig,
-    InscriptionInfo, PendingTx, PreparedAtomicBundle, PublishResult, SequencerChannelView,
-    SequencerCheckpoint, SequencerClient, SequencerConfig, TurnNotification, TxHash, WithdrawArg,
-    WithdrawInputs,
+    InscriptionInfo, PublishResult, SequencerChannelView, SequencerCheckpoint, SequencerClient,
+    SequencerConfig, TurnNotification, TxHash,
 };
 
 /// Inscriptions in the just-finalized txs — the permanent, settled part of the
@@ -151,10 +148,6 @@ pub enum ZoneTestError {
     BuildAtomicDeposit { message: String },
     #[error("failed to submit atomic zone deposit transaction: {message}")]
     SubmitAtomicDeposit { message: String },
-    #[error("failed to submit zone withdraw transaction: {message}")]
-    SubmitWithdraw { message: String },
-    #[error("timed out waiting for zone withdraw to appear in the indexer")]
-    WithdrawTimeout,
     #[error("failed to build custom zone transaction: {message}")]
     BuildCustomTx { message: String },
     #[error("failed to submit custom zone transaction: {message}")]
@@ -182,13 +175,6 @@ pub struct AtomicZoneDepositRequest {
     pub amount: Value,
     pub inscription_data: Inscription,
     pub metadata: Metadata,
-}
-
-/// Result of a withdraw scenario where the zone sequencer signs the channel
-/// withdraw and publishes the accompanying inscription.
-pub struct ZoneWithdrawSubmission {
-    pub withdraw: ChannelWithdrawOp,
-    pub publish: PublishResult,
 }
 
 pub struct ZoneDeposit {
@@ -268,18 +254,12 @@ fn to_policy_runtime(rt: runner::Runtime) -> PolicyRuntime {
 
 mod atomic;
 mod custom_policy;
-mod deposit_policy;
 mod observation;
 mod policies;
 mod transactions;
 
 use atomic::{build_atomic_deposit_op, build_atomic_deposit_transfer, sign_tx_zk};
-pub(super) use atomic::{publish_atomic_zone_withdraw, submit_zone_withdraw};
 pub(super) use custom_policy::{CustomRepublishDeps, start_custom_republish_policy};
-pub(super) use deposit_policy::{
-    BundleAnnounce, MultiSigBus, pin_payload, start_deposit_lifecycle_policy,
-    start_deposit_withdraw_policy, start_multisig_lifecycle_policy, withdraw_payload,
-};
 pub(super) use observation::{
     balance_update_payload, collect_indexed_messages, collect_indexed_messages_exactly_once,
     ensure_zone_messages_included, ensure_zone_transactions_included, keygen,
@@ -287,9 +267,8 @@ pub(super) use observation::{
     replayed_inscription_payloads, sequencer_config, sequencer_config_with_pending_submit_depth,
     wait_for_channel_transfer_input_count, wait_for_channel_view, wait_for_channel_wallet_counts,
     wait_for_channel_wallet_note, wait_for_deposit, wait_for_exact_indexed_payload_count,
-    wait_for_finalized_deposit_via_sequencer, wait_for_finalized_withdraw_via_sequencer,
-    wait_for_lib_advance, wait_for_messages_finalized, wait_for_transactions_finalized,
-    wait_for_turn_to_write, wait_for_withdraw,
+    wait_for_finalized_deposit_via_sequencer, wait_for_lib_advance, wait_for_messages_finalized,
+    wait_for_transactions_finalized, wait_for_turn_to_write,
 };
 pub(super) use policies::{
     start_balance_aware_policy, start_republish_lineage_policy, start_sequencer_event_loop,

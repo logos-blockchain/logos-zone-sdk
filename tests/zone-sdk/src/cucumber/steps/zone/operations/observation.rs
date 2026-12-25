@@ -152,7 +152,6 @@ pub async fn replay_finalized_history(
     // turn-gated), so the funding wallet is never exercised.
     let funding = FundingConfig {
         funding_pk: lb_groth16::Fr::from(1u64).into(),
-        change_pk: None,
         max_tx_fee: GasCost::new(u64::MAX),
         priority_fee_percent: FundingConfig::DEFAULT_PRIORITY_FEE_PERCENT,
     };
@@ -372,21 +371,6 @@ pub async fn wait_for_deposit(
     .await
 }
 
-/// Waits until the finalized channel history contains the expected withdraw.
-pub async fn wait_for_withdraw(
-    reader: &ZoneReaderConfig,
-    expected: &ChannelWithdrawOp,
-    timeout_duration: Duration,
-) -> Result<(), ZoneTestError> {
-    poll_replayed_history_until(
-        reader,
-        timeout_duration,
-        ZoneTestError::WithdrawTimeout,
-        |op| matches!(op, FinalizedOp::Withdraw(withdraw) if withdraw.op.inputs == expected.inputs),
-    )
-    .await
-}
-
 /// Waits until the finalized channel history contains a channel transfer whose
 /// input set has exactly `expected_inputs` notes.
 ///
@@ -452,22 +436,6 @@ pub async fn wait_for_finalized_deposit_via_sequencer(
                 && d.amount == expected_amount
                 && d.metadata == expected.metadata)
     })
-    .await
-}
-
-/// Waits until the sequencer's event stream surfaces the expected withdraw
-/// (matched by `outputs`). Drains the events channel as it goes.
-pub async fn wait_for_finalized_withdraw_via_sequencer(
-    events: &mut tokio::sync::broadcast::Receiver<Event>,
-    expected: &ChannelWithdrawOp,
-    duration: Duration,
-) -> Result<(), ZoneTestError> {
-    poll_sequencer_finalized_until(
-        events,
-        duration,
-        ZoneTestError::WithdrawTimeout,
-        |op| matches!(op, FinalizedOp::Withdraw(w) if w.op.inputs == expected.inputs),
-    )
     .await
 }
 

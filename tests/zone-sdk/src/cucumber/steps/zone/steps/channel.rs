@@ -1,13 +1,11 @@
 use lb_core::mantle::ops::channel::deposit::Metadata;
 
 use super::{
-    Step, StepResult, ZoneWorld, prepare_zone_channel_config,
-    publish_atomic_zone_withdraw_transaction, save_zone_checkpoint,
+    Step, StepResult, ZoneWorld, prepare_zone_channel_config, save_zone_checkpoint,
     sign_prepared_zone_channel_config, single_column_table, start_named_sequencer_with_startup,
     submit_atomic_zone_deposit_transaction, submit_prepared_zone_channel_config,
     submit_zone_channel_config, submit_zone_channel_split_transaction,
-    submit_zone_deposit_transaction, submit_zone_multi_deposit_transaction,
-    submit_zone_withdraw_transaction, when, zone_atomic_withdraw_rows, zone_config_row,
+    submit_zone_deposit_transaction, submit_zone_multi_deposit_transaction, when, zone_config_row,
 };
 
 #[when(expr = "I save current checkpoint of sequencer {string} as {string}")]
@@ -300,48 +298,6 @@ async fn step_submit_atomic_zone_deposit_transaction(
         message_alias,
         amount,
         Metadata::new_unchecked(metadata.into_bytes()),
-    )
-    .await
-}
-
-#[when(
-    expr = "sequencer {string} submits zone withdraw transaction {string} with inscription {string} of {int}"
-)]
-async fn step_submit_zone_withdraw_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    transaction_alias: String,
-    message_alias: String,
-    amount: u64,
-) -> StepResult {
-    submit_zone_withdraw_transaction(
-        world,
-        step,
-        &sequencer_alias,
-        transaction_alias,
-        message_alias,
-        amount,
-    )
-    .await
-}
-
-#[when(expr = "sequencer {string} publishes atomic withdraw {string} with inscription {string}:")]
-async fn step_publish_atomic_zone_withdraw_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    bundle_alias: String,
-    message_alias: String,
-) -> StepResult {
-    let withdraw_rows = zone_atomic_withdraw_rows(step)?;
-    publish_atomic_zone_withdraw_transaction(
-        world,
-        step,
-        &sequencer_alias,
-        bundle_alias,
-        message_alias,
-        withdraw_rows,
     )
     .await
 }

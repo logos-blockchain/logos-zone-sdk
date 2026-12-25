@@ -6,11 +6,12 @@ use lb_core::{
     mantle::{
         Note, NoteId, Op, Value,
         channel::{SlotTimeframe, SlotTimeout},
-        ledger::BoundedInputs,
+        ledger::{BoundedInputs, Outputs},
         ops::{
             OpProof,
             channel::{
                 VerifiedChannelKeys,
+                channel_transfer::ChannelTransferOp,
                 config::ChannelConfigOp,
                 deposit::{DepositOp, Metadata},
                 inscribe::InscriptionOp,
@@ -275,12 +276,10 @@ fn deposit_plus_inscription_is_adopted_as_custom() {
     }
 }
 
-/// An `[inscribe, channel_transfer]` whose transfer re-creates its inputs
-/// unchanged is a `PinDeposit` carrying both sides of the transfer.
+/// An `[inscribe, channel_transfer]` is not a shape the SDK publishes: it is
+/// custom, mirrored whole, and still advances the message tip.
 #[test]
-fn inscribe_plus_identity_transfer_is_pin_deposit() {
-    use crate::sequencer::types::ChannelNote;
-
+fn inscribe_plus_transfer_is_adopted_as_custom() {
     let channel_id = ChannelId::from([0; 32]);
     let pk = lb_key_management_system_service::keys::ZkPublicKey::from(Fr::from(7u64));
     let input_id = NoteId::from(Fr::from(42u64));
@@ -301,18 +300,13 @@ fn inscribe_plus_identity_transfer_is_pin_deposit() {
     let genesis = header_id(0);
     let block = header_id(1);
     let mut state = TxState::new(genesis, MsgId::root());
-    state.restore_channel_notes(vec![ChannelNote {
-        note_id: input_id,
-        value: 50,
-        pk,
-        slot: Slot::from(0),
-    }]);
     let old_lineage = state.channel_lineage(genesis);
 
     let classified = classify_channel_txs(std::slice::from_ref(&tx), channel_id);
-    assert!(matches!(&classified[0].kind, ChannelTxKind::PinDeposit(_)));
+    assert!(matches!(&classified[0].kind, ChannelTxKind::Custom { .. }));
 
     mirror_channel_txs(&mut state, &classified, channel_id);
+    assert!(state.is_tracked(&tx_hash), "mirrored for retry");
     state.process_block(
         block,
         genesis,
@@ -327,84 +321,11 @@ fn inscribe_plus_identity_transfer_is_pin_deposit() {
         .detect_channel_update(&old_lineage, block, &HashSet::new())
         .expect("update");
     assert_eq!(update.new_channel_tip, msg_id);
-    assert_eq!(update.adopted.len(), 1);
-    match &update.adopted[0] {
-        ChannelUpdateTx::PinDeposit(a) => {
-            assert_eq!(a.consumed_notes, BoundedInputs::from(input_id).into());
-            assert_eq!(a.outputs, Outputs::new([Note::new(50, pk)]));
-        }
-        other => panic!("expected PinDeposit, got {other:?}"),
-    }
-}
-
-/// A re-keying transfer (balance-preserving, but not an identity
-/// re-creation) is still a `PinDeposit`: the shape is what classifies, and
-/// the report carries the transfer's real outputs. It is mirrored for retry
-/// like any pin deposit.
-#[test]
-fn inscribe_plus_non_identity_transfer_is_pin_deposit_with_its_outputs() {
-    use crate::sequencer::types::ChannelNote;
-
-    let channel_id = ChannelId::from([0; 32]);
-    let pk = lb_key_management_system_service::keys::ZkPublicKey::from(Fr::from(7u64));
-    let rekeyed = lb_key_management_system_service::keys::ZkPublicKey::from(Fr::from(8u64));
-    let input_id = NoteId::from(Fr::from(42u64));
-
-    let inscribe = inscribe_op(channel_id, MsgId::root(), b"pin");
-    let msg_id = inscribe.id();
-    let transfer = ChannelTransferOp {
-        channel_id,
-        inputs: BoundedInputs::from(input_id).into(),
-        outputs: Outputs::new([Note::new(50, rekeyed)]),
-    };
-    let tx = unverified_tx_with_ops(vec![
-        Op::ChannelInscribe(inscribe),
-        Op::ChannelTransfer(transfer),
-    ]);
-    let tx_hash = tx.hash();
-
-    let genesis = header_id(0);
-    let block = header_id(1);
-    let mut state = TxState::new(genesis, MsgId::root());
-    state.restore_channel_notes(vec![ChannelNote {
-        note_id: input_id,
-        value: 50,
-        pk,
-        slot: Slot::from(0),
-    }]);
-    let old_lineage = state.channel_lineage(genesis);
-
-    let classified = classify_channel_txs(std::slice::from_ref(&tx), channel_id);
-    assert!(matches!(&classified[0].kind, ChannelTxKind::PinDeposit(_)));
-
-    mirror_channel_txs(&mut state, &classified, channel_id);
-    state.process_block(
-        block,
-        genesis,
-        genesis,
-        vec![tx_hash],
-        classified,
-        Vec::new(),
-        vec![],
-    );
-
     assert!(
-        state.is_tracked(&tx_hash),
-        "non-identity bundle is mirrored for retry"
+        matches!(update.adopted.as_slice(), [ChannelUpdateTx::Custom(tx)] if tx.hash() == tx_hash),
+        "{:?}",
+        update.adopted
     );
-    let update = state
-        .detect_channel_update(&old_lineage, block, &HashSet::new())
-        .expect("update");
-    assert_eq!(update.new_channel_tip, msg_id);
-    assert_eq!(update.adopted.len(), 1);
-    match &update.adopted[0] {
-        ChannelUpdateTx::PinDeposit(a) => {
-            assert_eq!(a.tx_hash, tx_hash);
-            assert_eq!(a.consumed_notes, BoundedInputs::from(input_id).into());
-            assert_eq!(a.outputs, Outputs::new([Note::new(50, rekeyed)]));
-        }
-        other => panic!("expected PinDeposit, got {other:?}"),
-    }
 }
 
 #[test]
@@ -553,10 +474,10 @@ fn multi_inscribe_tx_advances_tip_and_delivers_adopted_entries() {
     }
 }
 
+/// An `[inscribe, withdraw]` is not a shape the SDK publishes: it is custom,
+/// and still advances the message tip.
 #[test]
-fn adopted_bundle_carries_its_withdraws() {
-    // An inscription+withdraw bundle observed on chain surfaces in
-    // `adopted` as a typed bundle, withdraws included.
+fn inscribe_plus_withdraw_is_adopted_as_custom() {
     let channel_id = ChannelId::from([0; 32]);
     let inscribe = inscribe_op(channel_id, MsgId::root(), b"bundle");
     let msg_id = inscribe.id();
@@ -572,10 +493,7 @@ fn adopted_bundle_carries_its_withdraws() {
     let tx_hash = tx.hash();
 
     let classified = classify_channel_txs(std::slice::from_ref(&tx), channel_id);
-    assert!(matches!(
-        classified[0].kind,
-        ChannelTxKind::AtomicWithdraw(_)
-    ));
+    assert!(matches!(classified[0].kind, ChannelTxKind::Custom { .. }));
 
     let genesis = header_id(0);
     let block = header_id(1);
@@ -595,18 +513,12 @@ fn adopted_bundle_carries_its_withdraws() {
     let update = state
         .detect_channel_update(&old_lineage, block, &HashSet::new())
         .expect("update");
-    assert_eq!(update.adopted.len(), 1);
-    match &update.adopted[0] {
-        ChannelUpdateTx::AtomicWithdraw(a) => {
-            assert_eq!(a.inscription.this_msg, msg_id);
-            assert_eq!(a.withdraws.len(), 1);
-            assert_eq!(
-                a.withdraws[0].op.inputs,
-                BoundedInputs::from(withdrawn_note).into()
-            );
-        }
-        other => panic!("expected AtomicWithdraw, got {other:?}"),
-    }
+    assert_eq!(update.new_channel_tip, msg_id);
+    assert!(
+        matches!(update.adopted.as_slice(), [ChannelUpdateTx::Custom(tx)] if tx.hash() == tx_hash),
+        "{:?}",
+        update.adopted
+    );
 }
 
 #[test]
@@ -780,14 +692,7 @@ fn config_in_block_does_not_advance_channel_tip() {
 
     // The stale one lost its position to the mined I2; the live one goes
     // with the config landing, which takes the not-yet-mined tail.
-    let shed = state.shed_block(
-        block,
-        channel_id,
-        true,
-        Slot::genesis(),
-        0,
-        TxLimits::UNBOUNDED,
-    );
+    let shed = state.shed_block(block, Slot::genesis(), 0, TxLimits::UNBOUNDED);
     let shed_hashes: HashSet<TxHash> = shed.displaced.iter().map(Displaced::tx_hash).collect();
     assert_eq!(
         shed_hashes,
@@ -1135,7 +1040,7 @@ fn fork_event(block: &ApiBlock, tip: &ApiBlock) -> ProcessedBlockEvent {
 /// One driven event: the handler's result and what the sheds drained.
 struct Driven {
     result: BlockEventResult,
-    shed: Vec<PendingTx>,
+    shed: Vec<InscriptionInfo>,
     shed_other: Vec<SharedTx>,
     /// The conflict prefix the actor would report after the shed passes.
     common_prefix: Vec<ChannelUpdateTx>,
@@ -1150,11 +1055,41 @@ async fn drive(
     drive_with(&MockNode::default(), state, channel_id, events).await
 }
 
+/// [`drive`] shedding with LIB at each block's slot and a one-slot expiry
+/// window, so an entry unmined for two blocks after its first unmined
+/// sighting expires.
+async fn drive_expiring(
+    state: &mut Option<TxState>,
+    channel_id: ChannelId,
+    events: &[ProcessedBlockEvent],
+) -> Vec<Driven> {
+    let events: Vec<ProcessedBlockEvent> = events
+        .iter()
+        .map(|event| ProcessedBlockEvent {
+            lib_slot: event.tip_slot,
+            ..event.clone()
+        })
+        .collect();
+    drive_shedding(&MockNode::default(), state, channel_id, &events, 1).await
+}
+
 async fn drive_with(
     node: &MockNode,
     state: &mut Option<TxState>,
     channel_id: ChannelId,
     events: &[ProcessedBlockEvent],
+) -> Vec<Driven> {
+    drive_shedding(node, state, channel_id, events, 0).await
+}
+
+/// Drive `events` through block handling, shedding after each with the
+/// expiry `window`.
+async fn drive_shedding(
+    node: &MockNode,
+    state: &mut Option<TxState>,
+    channel_id: ChannelId,
+    events: &[ProcessedBlockEvent],
+    window: u64,
 ) -> Vec<Driven> {
     let mut current_tip = None;
     let mut lib_slot = Slot::genesis();
@@ -1176,7 +1111,7 @@ async fn drive_with(
         let mut shed = Vec::new();
         let mut shed_other = Vec::new();
         let displaced = s
-            .shed_block(tip, channel_id, true, lib_slot, 0, TxLimits::UNBOUNDED)
+            .shed_block(tip, event.lib_slot, window, TxLimits::UNBOUNDED)
             .displaced;
         for entry in displaced {
             match entry {
@@ -1252,7 +1187,7 @@ async fn fork_block_inscription_is_adopted_on_the_switch() {
     );
 }
 
-/// A fork block's pin deposit is adopted as one when its branch wins and
+/// A fork block's custom tx is adopted as one when its branch wins and
 /// shed as one when the branch loses: the kind stored at block scan serves
 /// the view, the pending set and the shed alike.
 #[tokio::test]
@@ -1298,13 +1233,13 @@ async fn fork_switch_mirrors_the_stored_classification() {
         .as_ref()
         .expect("F's branch wins");
     assert!(
-        matches!(switched.adopted.as_slice(), [ChannelUpdateTx::PinDeposit(pin)] if pin.tx_hash == pin_hash)
+        matches!(switched.adopted.as_slice(), [ChannelUpdateTx::Custom(tx)] if tx.hash() == pin_hash)
     );
+    assert!(r[4].shed.is_empty(), "nothing shed as an own inscription");
     assert!(
-        matches!(r[4].shed.as_slice(), [PendingTx::PinDeposit(pin)] if pin.tx_hash == pin_hash),
+        matches!(r[4].shed_other.as_slice(), [tx] if tx.hash() == pin_hash),
         "shed the way it was mirrored"
     );
-    assert_eq!(r[4].shed_other.len(), 0, "nothing shed as custom");
 }
 
 /// A fork block's deposit is reported when its branch wins the tip, not
@@ -1418,7 +1353,7 @@ async fn pending_suffix_survives_forks_until_a_competitor_is_canonical() {
     // Only the displaced suffix is shed; the re-mirrored i3', i4' read as
     // mined on the new branch.
     assert!(r[2].shed.is_empty() && r[3].shed.is_empty());
-    let shed: Vec<TxHash> = r[4].shed.iter().map(PendingTx::tx_hash).collect();
+    let shed: Vec<TxHash> = r[4].shed.iter().map(|info| info.tx_hash).collect();
     assert_eq!(shed, vec![i3_hash, i4_hash]);
     let s = state.as_ref().unwrap();
     assert_eq!(s.pending_publish_count(), 4, "i1, i2, i3', i4' mirrored");
@@ -1483,94 +1418,6 @@ async fn opaque_pending_tx_stays_in_the_view_across_a_bare_unmine() {
     assert!(r[1].shed_other.is_empty() && r[2].shed_other.is_empty());
     let shed: Vec<TxHash> = r[3].shed_other.iter().map(|tx| tx.hash()).collect();
     assert_eq!(shed, vec![custom_hash]);
-}
-
-/// A deposit re-created as `recreated`, our identity pin bundle spending it
-/// (pending, own), and a node serving the deposit event for block 1.
-struct PinFixture {
-    dep_tx: SignedOps<Unverified, StandardMode>,
-    pin_tx: SignedOps<Unverified, StandardMode>,
-    pin_id: MsgId,
-    recreated: NoteId,
-    node: MockNode,
-    state: TxState,
-}
-
-fn pin_fixture(ch: ChannelId) -> PinFixture {
-    let recreated = NoteId::from(Fr::from(1010u64));
-    let pk = lb_key_management_system_service::keys::ZkPublicKey::from(Fr::from(7u64));
-    let dep = deposit_op(ch, 1, Metadata::new_unchecked(b"d".to_vec()));
-    let dep_tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(dep.clone())]);
-    let pin_op = inscribe_op(ch, MsgId::root(), b"pin");
-    let pin_id = pin_op.id();
-    let pin_tx = unverified_tx_with_ops(vec![
-        Op::ChannelInscribe(pin_op.clone()),
-        Op::ChannelTransfer(ChannelTransferOp {
-            channel_id: ch,
-            inputs: BoundedInputs::from(recreated).into(),
-            outputs: Outputs::new([Note::new(50, pk)]),
-        }),
-    ]);
-    let note = DepositNote {
-        note_id: recreated,
-        value: 50,
-        pk,
-    };
-    let node = MockNode {
-        events: HashMap::from([(header_id(1), deposit_event(&dep_tx, &dep, 50, vec![note]))]),
-        ..MockNode::default()
-    };
-    let mut state = TxState::new(header_id(0), MsgId::root());
-    state
-        .submit_pin_deposit(
-            pin_tx.clone(),
-            MsgId::root(),
-            pin_id,
-            pin_op.inscription,
-            BoundedInputs::from(recreated).into(),
-            Outputs::new([Note::new(50, pk)]),
-        )
-        .unwrap();
-    PinFixture {
-        dep_tx,
-        pin_tx,
-        pin_id,
-        recreated,
-        node,
-        state,
-    }
-}
-
-/// A reorg dropping the deposit with the pin leaves the pin unlandable:
-/// shed it and its pending child, parent first.
-#[tokio::test]
-async fn bundle_whose_inputs_left_the_branch_is_shed_with_its_children() {
-    // G <- B1(deposit, pin) canonical; G <- B2 empty sibling: B2 wins.
-    let ch = ChannelId::from([0u8; 32]);
-    let f = pin_fixture(ch);
-    let (x_id, x_tx) = ins(ch, f.pin_id, b"x");
-    let (pin_hash, x_hash) = (f.pin_tx.hash(), x_tx.hash());
-    let b1 = api_block(1, 0, 1, vec![f.dep_tx.clone(), f.pin_tx.clone()]);
-    let b2 = api_block(2, 0, 2, Vec::new());
-
-    let mut state = f.state;
-    state
-        .submit_inscription(
-            x_tx,
-            f.pin_id,
-            x_id,
-            Inscription::new_unchecked(b"x".to_vec()),
-        )
-        .unwrap();
-    let mut state = Some(state);
-    let r = drive_with(&f.node, &mut state, ch, &[live_event(&b1), live_event(&b2)]).await;
-
-    assert!(r[0].shed.is_empty());
-    let shed: Vec<TxHash> = r[1].shed.iter().map(PendingTx::tx_hash).collect();
-    assert_eq!(shed, vec![pin_hash, x_hash], "pin first, then its child");
-    assert!(matches!(r[1].shed[0], PendingTx::PinDeposit(_)));
-    assert!(matches!(r[1].shed[1], PendingTx::Inscription(_)));
-    assert_eq!(state.as_ref().unwrap().pending_publish_count(), 0);
 }
 
 /// A custom tx (two chained inscriptions): `(last msg id, tx)`.
@@ -2007,14 +1854,8 @@ async fn dropped_tip_event_is_backfilled_before_the_tip_is_adopted() {
         "a, b and c are mined: nothing to resubmit"
     );
     assert!(
-        s.refund_candidates(
-            tip,
-            Slot::from(100),
-            0,
-            usize::MAX,
-            ChannelId::from([0; 32])
-        )
-        .is_empty(),
+        s.refund_candidates(tip, Slot::from(100), 0, usize::MAX)
+            .is_empty(),
         "mined publishes are not re-funded"
     );
 }
@@ -2167,88 +2008,67 @@ async fn extension_appends_adopted_to_the_previous_view() {
     assert_eq!(view.len(), 2, "P then N");
 }
 
-/// A shed bundle the consumer was told to revert can still land: its bytes
-/// stay in the L1 mempool. When it does, on a pure extension, it must be
-/// reported adopted — the shed removed it from pending, so the consumer
-/// no longer holds it. "Ours" is not "already applied".
+/// A shed own inscription the consumer was told to revert can still land:
+/// its bytes stay in the L1 mempool. When it does, on a pure extension, it
+/// must be reported adopted — the shed removed it from pending, so the
+/// consumer no longer holds it. "Ours" is not "already applied".
 #[tokio::test]
-async fn shed_bundle_that_lands_anyway_is_reported_adopted() {
-    // G <- B1(deposit, pin) canonical; G <- B2 empty: B2 wins, pin shed;
-    // B2 <- B3(deposit, pin): both re-mined from the mempool.
+async fn shed_own_inscription_that_lands_anyway_is_reported_adopted() {
+    // G <- B1(x) canonical; G <- B2 empty: B2 wins and x is unmined;
+    // B3, B4 empty: x outlives the expiry window and is shed on B4;
+    // B4 <- B5(x): re-mined from the mempool.
     let ch = ChannelId::from([0u8; 32]);
-    let mut f = pin_fixture(ch);
-    let pin_hash = f.pin_tx.hash();
-    let b1 = api_block(1, 0, 1, vec![f.dep_tx.clone(), f.pin_tx.clone()]);
+    let (x_id, x_tx) = ins(ch, MsgId::root(), b"x");
+    let x_hash = x_tx.hash();
+    let b1 = api_block(1, 0, 1, vec![x_tx.clone()]);
     let b2 = api_block(2, 0, 2, Vec::new());
-    let b3 = api_block(3, 2, 3, vec![f.dep_tx.clone(), f.pin_tx.clone()]);
-    let dep_event = f.node.events[&header_id(1)].clone();
-    f.node.events.insert(header_id(3), dep_event);
+    let b3 = api_block(3, 2, 3, Vec::new());
+    let b4 = api_block(4, 3, 4, Vec::new());
+    let b5 = api_block(5, 4, 5, vec![x_tx.clone()]);
 
-    let mut state = Some(f.state);
-    let r = drive_with(
-        &f.node,
+    let mut state = TxState::new(header_id(0), MsgId::root());
+    state
+        .submit_inscription(
+            x_tx,
+            MsgId::root(),
+            x_id,
+            Inscription::new_unchecked(b"x".to_vec()),
+        )
+        .unwrap();
+    let mut state = Some(state);
+    let r = drive_expiring(
         &mut state,
         ch,
-        &[live_event(&b1), live_event(&b2), live_event(&b3)],
+        &[
+            live_event(&b1),
+            live_event(&b2),
+            live_event(&b3),
+            live_event(&b4),
+            live_event(&b5),
+        ],
     )
     .await;
 
-    let shed: Vec<TxHash> = r[1].shed.iter().map(PendingTx::tx_hash).collect();
-    assert_eq!(shed, vec![pin_hash], "sanity: the pin is shed when B2 wins");
-    let u = r[2]
+    assert!(
+        r[1].shed.is_empty() && r[2].shed.is_empty(),
+        "sanity: a bare un-mine keeps x pending"
+    );
+    let shed: Vec<TxHash> = r[3].shed.iter().map(|info| info.tx_hash).collect();
+    assert_eq!(shed, vec![x_hash], "sanity: x expires on B4");
+    let u = r[4]
         .result
         .channel_update
         .as_ref()
-        .expect("the pin landing moves the channel tip");
+        .expect("x landing moves the channel tip");
     assert!(u.orphaned.is_empty());
     let adopted: Vec<TxHash> = u.adopted.iter().map(ChannelUpdateTx::tx_hash).collect();
     assert_eq!(
         adopted,
-        vec![pin_hash],
-        "a shed own bundle that lands anyway must be reported adopted"
+        vec![x_hash],
+        "a shed own inscription that lands anyway must be reported adopted"
     );
-    assert_eq!(u.new_channel_tip, f.pin_id);
-    assert!(r[2].shed.is_empty(), "it is mined on this branch");
-}
-
-/// The pin un-mined alone stays pending and silent; its note is back in
-/// the wallet view but reserved for it, so selection must not offer it.
-#[tokio::test]
-async fn bundle_whose_inputs_stayed_on_the_branch_is_kept_and_its_notes_reserved() {
-    // G <- B1(deposit) <- B2(pin) canonical; B1 <- B3 empty: B3 wins.
-    let ch = ChannelId::from([0u8; 32]);
-    let f = pin_fixture(ch);
-    let b1 = api_block(1, 0, 1, vec![f.dep_tx.clone()]);
-    let b2 = api_block(2, 1, 2, vec![f.pin_tx.clone()]);
-    let b3 = api_block(3, 1, 3, Vec::new());
-
-    let mut state = Some(f.state);
-    let r = drive_with(
-        &f.node,
-        &mut state,
-        ch,
-        &[live_event(&b1), live_event(&b2), live_event(&b3)],
-    )
-    .await;
-
-    assert!(r[2].shed.is_empty());
-    assert!(
-        r[2].result.channel_update.is_none(),
-        "bare un-mine is silent"
-    );
-    let s = state.as_ref().unwrap();
-    assert_eq!(s.pending_publish_count(), 1);
-    let has = |v: &crate::sequencer::ChannelWalletView| {
-        v.finalized
-            .iter()
-            .chain(v.unfinalized.iter())
-            .any(|n| n.note_id == f.recreated)
-    };
-    assert!(has(&s.channel_wallet_view(Some(header_id(3)))));
-    assert!(
-        !has(&s.spendable_wallet_view(Some(header_id(3)), ch)),
-        "reserved"
-    );
+    assert_eq!(u.new_channel_tip, x_id);
+    assert!(r[4].shed.is_empty(), "it is mined on this branch");
 }
 
 /// Flip-flop reorg: B wins, loses to B', wins back. Its entry was shed on
@@ -2309,9 +2129,9 @@ async fn flip_flop_reorg_re_mirrors_the_readopted_block() {
     assert_eq!(msg_ids(&r[8].common_prefix), vec![i1_id, i2_id]);
     // Each switch sheds only the loser; the winner, re-mirrored from the
     // store, reads as mined on its branch.
-    let shed: Vec<TxHash> = r[3].shed.iter().map(PendingTx::tx_hash).collect();
+    let shed: Vec<TxHash> = r[3].shed.iter().map(|info| info.tx_hash).collect();
     assert_eq!(shed, vec![i2_hash]);
-    let shed: Vec<TxHash> = r[5].shed.iter().map(PendingTx::tx_hash).collect();
+    let shed: Vec<TxHash> = r[5].shed.iter().map(|info| info.tx_hash).collect();
     assert_eq!(shed, vec![i2a_hash]);
     assert!(r[8].shed.is_empty());
     let s = state.as_ref().unwrap();
@@ -2617,16 +2437,9 @@ async fn finalized_inscription_is_not_reported_orphaned() {
     let s = state.as_mut().unwrap();
     assert_eq!(s.pending_publish_count(), 0);
     assert!(
-        s.shed_block(
-            header_id(3),
-            channel_id,
-            true,
-            Slot::genesis(),
-            0,
-            TxLimits::UNBOUNDED,
-        )
-        .displaced
-        .is_empty(),
+        s.shed_block(header_id(3), Slot::genesis(), 0, TxLimits::UNBOUNDED)
+            .displaced
+            .is_empty(),
         "nothing pending to shed: a resurrected finalized entry would be reported orphaned here"
     );
 }
