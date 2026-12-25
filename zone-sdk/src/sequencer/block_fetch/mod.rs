@@ -8,15 +8,10 @@ use lb_core::{
     header::HeaderId,
     mantle::{
         SignedOps,
-        ledger::{
-            Inputs, Outputs,
-            verification_mode::{StandardMode, VerificationMode},
-        },
+        ledger::verification_mode::{StandardMode, VerificationMode},
         ops::{
             OpId as _, OpRef,
-            channel::{
-                ChannelId, MsgId, channel_transfer::ChannelTransferOp, inscribe::Inscription,
-            },
+            channel::{ChannelId, MsgId, inscribe::Inscription},
         },
         traits::Hashable as _,
         transactions::{
@@ -31,10 +26,10 @@ use super::{
     TARGET,
     block_states::{BlockChannelTx, ChannelTxKind, NoteOp, SharedTx},
     channel_wallet::note_ops_from_txs,
-    state::{ChannelUpdateInfo, Displaced, PendingBundle, TxState},
+    state::{ChannelUpdateInfo, Displaced, TxState},
     types::{
-        AtomicWithdrawInfo, ChannelTransferInfo, ChannelUpdateTx, ConfigInfo, DepositInfo, Error,
-        FinalizedOp, FinalizedTx, InscriptionInfo, PendingTx, PinDepositInfo, WithdrawInfo,
+        ChannelTransferInfo, ChannelUpdateTx, ConfigInfo, DepositInfo, Error, FinalizedOp,
+        FinalizedTx, InscriptionInfo, WithdrawInfo,
     },
 };
 use crate::{
@@ -47,8 +42,7 @@ pub(super) struct BlockEventResult {
     /// Finalized channel txs in tx/op execution order across blocks. Each
     /// [`FinalizedTx`] groups all channel-relevant ops from a single Mantle
     /// tx — inscriptions (ours or others'), deposits (with `amount` from the
-    /// chain events API) and withdraws (standalone or part of an atomic
-    /// inscription+withdraw bundle).
+    /// chain events API) and withdraws.
     pub(super) finalized_items: Vec<FinalizedTx>,
     pub(super) channel_update: Option<ChannelUpdateInfo>,
     /// What the view held before this event, for [`common_prefix`].
@@ -431,46 +425,18 @@ fn mirror_channel_txs<'a>(
     channel_id: ChannelId,
 ) {
     for block_tx in classified {
-        let (info, bundle) = match &block_tx.kind {
-            ChannelTxKind::Inscription(i) => (i, PendingBundle::Plain),
-            ChannelTxKind::AtomicWithdraw(a) => (
-                &a.inscription,
-                PendingBundle::Withdraw {
-                    withdraws: a.withdraws.clone(),
-                    outputs: a.outputs.clone(),
-                },
-            ),
-            ChannelTxKind::PinDeposit(a) => (
-                &a.inscription,
-                PendingBundle::PinDeposit {
-                    consumed_notes: a.consumed_notes.clone(),
-                    outputs: a.outputs.clone(),
-                },
+        match &block_tx.kind {
+            ChannelTxKind::Inscription(info) => state.observe_channel_inscription(
+                Arc::clone(&block_tx.tx),
+                info.parent_msg,
+                info.this_msg,
+                info.payload.clone(),
             ),
             ChannelTxKind::Config(_) | ChannelTxKind::Custom { .. } => {
                 state.observe_other_tx(Arc::clone(&block_tx.tx), channel_id);
-                continue;
             }
-        };
-        state.observe_channel_inscription(
-            Arc::clone(&block_tx.tx),
-            info.parent_msg,
-            info.this_msg,
-            info.payload.clone(),
-            bundle,
-        );
+        }
     }
-}
-
-/// A tx's `ChannelTransfer` ops for `channel_id`, in op order.
-pub(super) fn channel_transfers(
-    tx: &SignedOps<Unverified, StandardMode>,
-    channel_id: ChannelId,
-) -> impl Iterator<Item = &ChannelTransferOp> {
-    tx.op_refs_iter().filter_map(move |op| match op {
-        OpRef::ChannelTransfer(t) if t.channel_id == channel_id => Some(t),
-        _ => None,
-    })
 }
 
 /// Extract a tx's channel inscriptions, in op order. `ChannelConfig` ops are
@@ -520,10 +486,9 @@ pub fn channel_configs(
         .collect()
 }
 
-/// Convert a shed pending entry into a [`ChannelUpdateTx`] for surfacing to
-/// the consumer.
-pub(super) fn orphan_from_shed(entry: PendingTx) -> ChannelUpdateTx {
-    let info = entry.inscription();
+/// Convert a shed own inscription into a [`ChannelUpdateTx`] for surfacing
+/// to the consumer.
+pub(super) fn orphan_from_shed(info: InscriptionInfo) -> ChannelUpdateTx {
     debug!(
         target: TARGET,
         "  orphaned: payload={:?}, tx={}, msg_id={}",
@@ -531,11 +496,7 @@ pub(super) fn orphan_from_shed(entry: PendingTx) -> ChannelUpdateTx {
         hex::encode(info.tx_hash.0),
         hex::encode(info.this_msg.as_ref()),
     );
-    match entry {
-        PendingTx::Inscription(i) => ChannelUpdateTx::Inscription(i),
-        PendingTx::AtomicWithdraw(a) => ChannelUpdateTx::AtomicWithdraw(a),
-        PendingTx::PinDeposit(a) => ChannelUpdateTx::PinDeposit(a),
-    }
+    ChannelUpdateTx::Inscription(info)
 }
 
 /// Result of fetching and processing a slot range.
@@ -937,7 +898,7 @@ fn apply_backfilled_block(
 }
 
 /// Classify a block's channel-touching txs in tx-then-op order: a `publish`
-/// inscription, an atomic bundle, or a custom shape the SDK cannot produce.
+/// inscription, a config, or a custom shape the SDK cannot produce.
 /// `ChannelConfig` ops chain on the channel's own config lineage, never
 /// touch the message tip, and yield no entries.
 ///
@@ -974,10 +935,10 @@ pub(super) fn classify_channel_tx(
     let mut config_entries: Vec<InscriptionInfo> = Vec::new();
     let mut inscribes = 0usize;
     let mut configs = 0usize;
-    let mut withdraws: Vec<WithdrawInfo> = Vec::new();
     let mut transfers = 0usize;
-    let mut channel_transfers = 0usize;
-    let mut channel_transfer: Option<(Inputs, Outputs)> = None;
+    // Withdraws and channel transfers of this channel: ops the SDK does not
+    // bundle with an inscription or a config, so they make the tx custom.
+    let mut fund_moves = 0usize;
     let mut foreign_ops = false;
 
     for op in tx.op_refs() {
@@ -1018,14 +979,10 @@ pub(super) fn classify_channel_tx(
                 });
             }
             OpRef::ChannelWithdraw(withdraw) if withdraw.channel_id == channel_id => {
-                withdraws.push(WithdrawInfo {
-                    tx_hash,
-                    op: (*withdraw).clone(),
-                });
+                fund_moves += 1;
             }
             OpRef::ChannelTransfer(transfer) if transfer.channel_id == channel_id => {
-                channel_transfers += 1;
-                channel_transfer = Some((transfer.inputs.clone(), transfer.outputs.clone()));
+                fund_moves += 1;
             }
             OpRef::Transfer(_) => transfers += 1,
             _ => foreign_ops = true,
@@ -1037,37 +994,10 @@ pub(super) fn classify_channel_tx(
         return None;
     }
 
-    let clean = !foreign_ops && transfers <= 1;
-    let kind = if clean && inscribes == 1 && configs == 0 && channel_transfers <= 1 {
-        let inscription = entries.pop().expect("exactly one inscribe entry");
-        match (withdraws.is_empty(), channel_transfers) {
-            // `[inscribe, channel_transfer, withdraw…]`. Only re-issue of our
-            // own orphaned bundle needs the outputs; an observed one has none.
-            (false, _) => ChannelTxKind::AtomicWithdraw(AtomicWithdrawInfo {
-                tx_hash,
-                inscription,
-                withdraws,
-                outputs: Outputs::empty(),
-            }),
-            // `[inscribe, channel_transfer]` — transfer consumes the deposited note.
-            (true, 1) => {
-                let (consumed_notes, outputs) =
-                    channel_transfer.expect("channel_transfers == 1 implies a captured transfer");
-                ChannelTxKind::PinDeposit(PinDepositInfo {
-                    tx_hash,
-                    inscription,
-                    consumed_notes,
-                    outputs,
-                })
-            }
-            (true, _) => ChannelTxKind::Inscription(inscription),
-        }
-    } else if clean
-        && configs == 1
-        && inscribes == 0
-        && withdraws.is_empty()
-        && channel_transfers == 0
-    {
+    let clean = !foreign_ops && transfers <= 1 && fund_moves == 0;
+    let kind = if clean && inscribes == 1 && configs == 0 {
+        ChannelTxKind::Inscription(entries.pop().expect("exactly one inscribe entry"))
+    } else if clean && configs == 1 && inscribes == 0 {
         // A pure single-config tx — the config-lineage analogue of a clean
         // single inscription.
         ChannelTxKind::Config(config_entries.pop().expect("exactly one config entry"))
@@ -1189,7 +1119,7 @@ fn lineage_ids(
                 .map(|info| (info.this_msg, info.parent_msg))
                 .collect()
         }
-        _ => Vec::new(),
+        ChannelUpdateTx::Inscription(_) => Vec::new(),
     };
     typed.into_iter().chain(opaque)
 }

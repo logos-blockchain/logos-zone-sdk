@@ -111,7 +111,7 @@ This means a sequencer can call `publish` from any task at any moment; the SDK w
 ```rust
 // From the drive task, once `Event::Ready` has fired.
 let (result, checkpoint) = sequencer.handle().publish(zone_block).await?;
-// `result.tx` is a `PendingTx::Inscription(...)`.
+// `result.tx` is the `InscriptionInfo` of the new entry.
 // `checkpoint` is up to date with the new pending entry.
 // The post may not have hit the node yet if it is not our turn.
 ```
@@ -202,8 +202,8 @@ let ((result, checkpoint), signed_tx) = sequencer
 When the channel has been moved to a threshold larger than 1, `handle.channel_config` is no longer sufficient — it only signs with the local key. The SDK splits the change into a prepare step and a submit step, but it **does not orchestrate signature collection across sequencers**; the committee transport (how the prepared tx and the signatures are exchanged) is the application's responsibility. To put the tx on that transport, send `tx_bytes::to_bytes(prepared.tx())` and read it back with `tx_bytes::from_bytes`: the bytes carry their layout, so they decode whatever era they were built in. A co-signer signs the hash of the tx it decoded and inspected, never a payload handed to it separately.
 
 1. One sequencer proposes the change with `handle.prepare_channel_config(..)`, which builds and funds the config tx and returns a `PreparedChannelConfig`.
-2. Each key holder inspects `prepared.tx()` and signs it with `prepared.sign_with(&key)`, which returns an `IndexedSignature` indexed against the channel's current accredited keys. A key holder without a running sequencer is handed the ops and calls `sign_inspected(&key, &accredited_keys, &tx, &sign_payload)`, which refuses a payload that is not the hash of the ops it inspected; `sign_prepared` signs whatever bytes it is given and is for a holder that has verified the payload some other way. The same applies to a `PreparedAtomicBundle`: inspect `prepared.tx()` before signing. Everything the signature authorizes is in those ops: the channel transfer's outputs are the notes the bundle creates, and the withdraw ops name the notes that leave the channel.
-3. The proposer gathers `prepared.signing_threshold` signatures — the channel's current `configuration_threshold` — into `IndexedSignatures` and submits them with `handle.submit_channel_config(prepared, signatures)`.
+2. Each key holder inspects `prepared.tx()` and signs it with `prepared.sign_with(&key)`, which returns an `IndexedSignature` indexed against the channel's current accredited keys. A key holder without a running sequencer is handed the ops and calls `sign_inspected(&key, &accredited_keys, &tx, &sign_payload)`, which refuses a payload that is not the hash of the ops it inspected; `sign_prepared` signs whatever bytes it is given and is for a holder that has verified the payload some other way. Everything the signature authorizes is in those ops.
+3. The proposer gathers `prepared.signing_threshold` signatures — the channel's current `configuration_threshold` — into `IndexedSignatures` and submits them with `handle.submit_channel_config(prepared, signatures)`, which refuses a set the ledger would not accept (wrong count, unknown index, signature that does not verify) as `Error::InvalidMultiSig`.
 
 ```rust
 use lb_core::mantle::{
@@ -236,8 +236,6 @@ let (result, checkpoint) = sequencer
     .submit_channel_config(prepared, signatures)?;
 ```
 
-The `Multi-sig deposit lifecycle reacts across independent sequencers` scenario in `tests/zone-sdk/features/zone.feature` runs this flow with distinct signers, then pins and withdraws a deposit under the resulting 2-of-3 config via `prepare_pin_deposit` / `prepare_atomic_withdraw` and `submit_atomic_bundle`.
-
 
 ## Competing writes and republish
 
@@ -263,7 +261,7 @@ if let Event::BlocksProcessed { channel_update, .. } = event {
 `ChannelUpdate` has two variants, cut along the channel view rather than the L1 branch:
 
 - `Extension { adopted }` — nothing you hold became invalid. Append `adopted` to your non-finalized state. A block that changes the L1 branch without touching the channel view is still an extension.
-- `Conflict { common_prefix, adopted, orphaned }` — entries left the view: a competing entry took their parent, a competing spend took a bundle's inputs, or a config change invalidated the pending tail. `orphaned` is never empty. `common_prefix` is what the previous and the new view share above the finalized boundary, so `common_prefix ++ adopted`, available as `channel_update.canonical_chain()`, is the whole non-finalized view at the new tip. It includes your own unmined publishes, which chain on the mined tip.
+- `Conflict { common_prefix, adopted, orphaned }` — entries left the view: a competing entry took their parent, or a config change invalidated the pending tail. `orphaned` is never empty. `common_prefix` is what the previous and the new view share above the finalized boundary, so `common_prefix ++ adopted`, available as `channel_update.canonical_chain()`, is the whole non-finalized view at the new tip. It includes your own unmined publishes, which chain on the mined tip.
 
 Two ways to consume a conflict, depending on whether your state can undo an entry's effects:
 
@@ -276,13 +274,13 @@ The integration tests provide reference policies that run this re-publish loop a
 
 If the orphan policy is too aggressive — e.g., the orphan was caused by genuine application-level conflict, not a race — the consumer can choose to drop the payload, deduplicate against a higher-level transaction stream, or apply any other custom rule. The SDK only surfaces the event; the resolution policy is yours.
 
-Channel txs built outside the publish API are classified by shape, not by how they were submitted. A tx that looks like publish output — one inscription plus at most one funding transfer — surfaces as `ChannelUpdateTx::Inscription`; with withdraws (and at most one channel transfer) added, as `ChannelUpdateTx::AtomicWithdraw`; with one channel transfer and no withdraws, as `ChannelUpdateTx::PinDeposit`. A lone config, plus at most one funding transfer, surfaces as `ChannelUpdateTx::Config`. Anything else surfaces as `ChannelUpdateTx::Custom(SignedOps)` — the SDK hands back the whole transaction and it is up to the consumer to parse it (the `channel_inscriptions` helper extracts its inscriptions) and decide how to recover it. The main API is `publish`, `publish_atomic_withdraw` and `publish_pin_deposit`.
+Channel txs built outside the publish API are classified by shape, not by how they were submitted. A tx that looks like publish output — one inscription plus at most one funding transfer — surfaces as `ChannelUpdateTx::Inscription`. A lone config, plus at most one funding transfer, surfaces as `ChannelUpdateTx::Config`. Anything else, an inscription bundled with a channel transfer or a withdraw included, surfaces as `ChannelUpdateTx::Custom(SignedOps)` — the SDK hands back the whole transaction and it is up to the consumer to parse it (the `channel_inscriptions` helper extracts its inscriptions) and decide how to recover it.
 
 ### Stuck transactions: re-funding and expiry
 
 A pending tx that stays unmined on the branch for longer than `SequencerConfig::stale_refund_slots` LIB slots (default 30, `0` disables) is eligible for stale recovery. The timeout alone does not establish whether the node still holds the tx or whether its fee inputs remain spendable. What happens next depends on who can sign it:
 
-- **Single-signer publishes** — `publish`, `publish_atomic_withdraw`, `publish_pin_deposit` — are re-funded and re-signed by the SDK, then posted again. The message id and parent are unchanged, only the tx hash is: a tx hash is not a stable identity for a published message, the message id is. Nothing is reported, and entries chained on it keep chaining.
+- **Single-signer publishes** — `publish` — are re-funded and re-signed by the SDK, then posted again. The message id and parent are unchanged, only the tx hash is: a tx hash is not a stable identity for a published message, the message id is. Nothing is reported, and entries chained on it keep chaining.
 - **Multi-sig and custom txs** — anything submitted through `submit_channel_config` / `submit_signed_tx` — are shed and reported in `orphaned` on the next `BlocksProcessed`, together with everything chained on them. Re-prepare, collect signatures again, submit again. A config position holds one pending continuation, so `prepare_channel_config` refuses a second config on a parent that already has one pending until it lands or expires.
 
 Re-funding cannot help a tx that breaks the limits of the era the chain is in: the most bytes an inscription or a deposit's metadata may carry, and the most bytes a tx may take. These limits can shrink when an era changes. A pending tx that is not mined on the branch and breaks them is shed on the next `BlocksProcessed`, whoever signed it, together with everything chained on it, and reported in `orphaned`. Entries ahead of it in the pending tail stay. The SDK reads the limits from the node at startup and again on the first block of each era, so a restored checkpoint is judged against the current era too. `ZoneSequencer::max_inscription_size` tells what a new inscription must fit.
@@ -291,8 +289,8 @@ Re-funding cannot help a tx that breaks the limits of the era the chain is in: t
 
 - **`channel_config` is single-sig only.** `SequencerHandle::channel_config` signs with the local sequencer's key only, so it works for `configuration_threshold == 1` channels. For threshold > 1, use the `prepare_channel_config` → `sign_with` → `submit_channel_config` flow above; collecting the signatures is up to the application.
 
-- **`publish_atomic_withdraw` requires `transfer_threshold == 1`.** Multi-sig withdraws use the lower-level flow: `prepare_tx` → distribute → collect signatures → `submit_signed_tx`. See [`BRIDGING.md`](BRIDGING.md#multi-sequencer-zones) for the worked example.
+- **Withdraws are built by the application.** The SDK has no one-shot withdraw: a withdraw is `prepare_tx` → distribute → collect signatures → `submit_signed_tx`, whatever the `transfer_threshold`. See [`BRIDGING.md`](BRIDGING.md#building-a-withdraw) for the worked example.
 
 - **No SDK-level coordination layer.** Off-chain coordination (who proposes config changes, how unsigned txs and signatures are transported between sequencers, how orphan-republish is gated across competing writers) is the application's responsibility. The SDK surfaces per-sequencer state and accepts independent calls; coordination is built on top.
 
-- **Reorg-aware recovery for multi-sig.** An orphaned bundle surfaces as `ChannelUpdateTx::AtomicWithdraw` with its withdraws regardless of how it was signed and of whether it was ever mined, but the SDK cannot re-sign a multi-sig tx: the consumer must re-run the `prepare_tx` → collect-signatures → `submit_signed_tx` flow. This is documented in [`BRIDGING.md`](BRIDGING.md#reorgs-and-republish). An orphaned multi-sig config change surfaces as `ChannelUpdateTx::Config` and is recovered the same way, by re-running `prepare_channel_config` → collect signatures → `submit_channel_config`.
+- **Reorg-aware recovery for caller-built txs.** An orphaned withdraw tx surfaces as `ChannelUpdateTx::Custom` whether or not it was ever mined, and the SDK cannot re-sign it: the consumer must re-run the `prepare_tx` → collect-signatures → `submit_signed_tx` flow. This is documented in [`BRIDGING.md`](BRIDGING.md#reorgs-and-republish). An orphaned multi-sig config change surfaces as `ChannelUpdateTx::Config` and is recovered the same way, by re-running `prepare_channel_config` → collect signatures → `submit_channel_config`.

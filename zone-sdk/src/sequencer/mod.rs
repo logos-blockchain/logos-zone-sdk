@@ -101,10 +101,9 @@ pub use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519Pu
 // only the hash of ops the holder has read.
 pub use tx_builder::{sign_inspected, sign_prepared};
 pub use types::{
-    AtomicWithdrawInfo, ChannelNote, ChannelTransferInfo, ChannelUpdate, ChannelUpdateTx,
-    ChannelWalletView, ConfigInfo, DepositInfo, Error, Event, FinalizedOp, FinalizedTx,
-    FundingConfig, InscriptionInfo, PendingFunding, PendingTx, PreparedAtomicBundle,
-    PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
-    SequencerConfig, TurnNotification, WithdrawArg, WithdrawInfo, WithdrawInputs,
+    ChannelNote, ChannelTransferInfo, ChannelUpdate, ChannelUpdateTx, ChannelWalletView,
+    ConfigInfo, DepositInfo, Error, Event, FinalizedOp, FinalizedTx, FundingConfig,
+    InscriptionInfo, PendingFunding, PreparedChannelConfig, PublishResult, SequencerChannelView,
+    SequencerCheckpoint, SequencerConfig, TurnNotification, WithdrawInfo,
 };
 pub use zone_sequencer::ZoneSequencer;

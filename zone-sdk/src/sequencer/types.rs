@@ -9,7 +9,7 @@ use lb_core::{
         SignedOps, Value,
         channel::ChannelState,
         gas::GasCost,
-        ledger::{Inputs, NoteId, Outputs, verification_mode::StandardMode},
+        ledger::{Inputs, NoteId, verification_mode::StandardMode},
         ops::{
             Op, OpProof,
             channel::{
@@ -22,9 +22,7 @@ use lb_core::{
     },
     proofs::channel_multi_sig_proof::IndexedSignature,
 };
-use lb_key_management_system_service::keys::{
-    Ed25519Key, Ed25519PublicKey, Ed25519Signature, UnverifiedEd25519PublicKey, ZkPublicKey,
-};
+use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519PublicKey, ZkPublicKey};
 
 use super::{
     checkpoint::{self, CheckpointError},
@@ -96,17 +94,17 @@ pub struct PendingFunding {
 
 /// Result of a publish operation.
 ///
-/// `tx` carries the [`PendingTx`] the caller just enqueued — inscriptions or
-/// atomic-withdraw bundles. The tx has been accepted into the sequencer's
-/// pending set and the post is queued onto the drive loop's in-flight pool;
-/// it has not necessarily been delivered to the node yet. Consumers use this
-/// to apply the entry to their local state right away — it won't echo back
-/// in [`ChannelUpdate::adopted`] on chain extension. On a branch change the
-/// full delta is reported, where `this_msg` is the dedup identity.
+/// `tx` carries the [`InscriptionInfo`] the caller just enqueued. The tx has
+/// been accepted into the sequencer's pending set and the post is queued onto
+/// the drive loop's in-flight pool; it has not necessarily been delivered to
+/// the node yet. Consumers use this to apply the entry to their local state
+/// right away — it won't echo back in [`ChannelUpdate::adopted`] on chain
+/// extension. On a branch change the full delta is reported, where
+/// `this_msg` is the dedup identity.
 #[derive(Debug, Clone)]
 pub struct PublishResult {
-    /// The enqueued tx (inscription or atomic withdraw bundle).
-    pub tx: PendingTx,
+    /// The enqueued tx.
+    pub tx: InscriptionInfo,
 }
 
 impl PublishResult {
@@ -114,7 +112,7 @@ impl PublishResult {
     /// rebuilds the tx under a new hash, so match a message by its `this_msg`.
     #[must_use]
     pub const fn tx_hash(&self) -> TxHash {
-        self.tx.tx_hash()
+        self.tx.tx_hash
     }
 }
 
@@ -212,164 +210,29 @@ impl PreparedChannelConfig {
     }
 }
 
-/// A funded atomic channel bundle awaiting external multi-sig signatures.
-///
-/// The multi-sig counterpart of [`publish_atomic_withdraw`] /
-/// [`publish_pin_deposit`]. The caller collects a signature from each required
-/// key holder over `sign_payload`, gathers them into
-/// [`IndexedSignatures`](super::IndexedSignatures), and submits via
-/// [`submit_atomic_bundle`]. The bundled inscription is turn-gated, so prepare
-/// and submit from the current-turn sequencer. The funded transaction is
-/// readable via [`Self::tx`], and what it withdraws or pins via
-/// [`Self::kind`], so every signer can inspect what it authorizes; a key
-/// holder given only the ops signs them with
-/// [`sign_inspected`](super::sign_inspected). The fee-transfer proof, the
-/// inscription signature and the bundle metadata carry straight back into
-/// submission.
-///
-/// [`publish_atomic_withdraw`]: super::SequencerHandle::publish_atomic_withdraw
-/// [`publish_pin_deposit`]: super::SequencerHandle::publish_pin_deposit
-/// [`submit_atomic_bundle`]: super::SequencerHandle::submit_atomic_bundle
-#[derive(Debug, Clone)]
-pub struct PreparedAtomicBundle {
-    pub(crate) tx: Ops,
-    pub(crate) transfer_proof: Option<OpProof>,
-    pub(crate) pre_fund: MantleTxBuilder,
-    /// The preparing sequencer's inscription signature — authorized by the
-    /// single round-robin sequencer, not the threshold.
-    pub(crate) inscribe_sig: Ed25519Signature,
-    pub(crate) parent: MsgId,
-    pub(crate) msg_id: MsgId,
-    pub(crate) inscribe: Inscription,
-    pub(crate) signer: Ed25519PublicKey,
-    pub(crate) kind: PreparedBundleKind,
-    /// The exact bytes each accredited key must sign (the funded tx hash's
-    /// signing bytes).
-    pub sign_payload: Vec<u8>,
-    /// The channel's current accredited keys, in index order. Each collected
-    /// signature must be indexed by this key's position here.
-    pub accredited_keys: Vec<UnverifiedEd25519PublicKey>,
-    /// The channel's current `transfer_threshold` — how many of the
-    /// `accredited_keys` must sign to authorize the transfer/withdraw ops.
-    pub signing_threshold: u16,
-}
-
-impl PreparedAtomicBundle {
-    /// The full transaction the collected signatures will authorize, ops in
-    /// execution order: the inscription, then the channel transfer and any
-    /// withdraws, with the fee transfer the funding added.
-    ///
-    /// A multi-sig signature is over the hash of *these ops*, and the ledger
-    /// accepts that same signature as proof for every channel op in the tx. A
-    /// signer must therefore inspect the whole list, the transfer's outputs
-    /// and the withdraws included, before signing [`Self::sign_payload`].
-    #[must_use]
-    pub const fn tx(&self) -> &Ops {
-        &self.tx
-    }
-
-    /// The fee transfer's proof (spending the preparer's funding wallet), if
-    /// the tx was funded. Not covered by the signed hash, so it does not affect
-    /// what a signature authorizes; exposed so a signer can judge whether the
-    /// tx is landable.
-    #[must_use]
-    pub const fn transfer_proof(&self) -> Option<&OpProof> {
-        self.transfer_proof.as_ref()
-    }
-
-    /// Sign this bundle with `signing_key`; see
-    /// [`PreparedChannelConfig::sign_with`]. The payload is derived from
-    /// [`Self::tx`], never taken on trust.
-    pub fn sign_with(&self, signing_key: &Ed25519Key) -> Result<IndexedSignature, Error> {
-        sign_inspected(
-            signing_key,
-            &self.accredited_keys,
-            &self.tx,
-            &self.sign_payload,
-        )
-    }
-}
-
-/// The op-specific tail of a [`PreparedAtomicBundle`], carried from prepare
-/// to submission so the pending tx is tracked by what it does.
-#[derive(Debug, Clone)]
-pub enum PreparedBundleKind {
-    AtomicWithdraw {
-        withdraws: Vec<WithdrawInfo>,
-        outputs: Outputs,
-    },
-    PinDeposit {
-        consumed_notes: Inputs,
-        outputs: Outputs,
-    },
-}
-
-/// One withdraw to bundle atomically with an inscription.
-///
-/// The SDK fills `channel_id` from internal state.
-/// The caller only specifies the outputs (recipients + amounts).
-#[derive(Debug, Clone)]
-pub struct WithdrawArg {
-    pub outputs: Outputs,
-}
-
-/// Which channel notes fund the transfer half of an atomic withdraw.
-///
-/// The withdraw first transfers channel notes to the recipient keys, so the
-/// bundle has to consume enough channel notes to cover the withdrawn amount.
-/// [`Self::Auto`] lets the SDK pick them — covering with the newest notes first
-/// (spending recent notes and preserving the older, matured positions) and
-/// sweeping dust into the remaining input slots to keep the wallet compact.
-/// [`Self::Explicit`] pins an exact input set the caller has chosen — e.g. to
-/// apply its own dust/age policy — which the SDK validates against the tracked
-/// note set. A caller sources those ids from
-/// [`ZoneSequencer::channel_wallet`](super::ZoneSequencer::channel_wallet),
-/// which lists the tracked [`ChannelNote`]s (id, value, pk, slot).
-///
-/// On orphan recovery the input choice need not be reproduced: republish with
-/// `Auto` (reselects the right notes for the new branch) or a fresh `Explicit`
-/// set re-derived from the current `channel_wallet()` view. The rebuilt bundle
-/// re-anchors on the current tip, so the orphaned one can no longer land — the
-/// input set carries no identity of its own.
-#[derive(Debug, Clone)]
-pub enum WithdrawInputs {
-    /// Let the SDK select covering notes from the tracked note set.
-    Auto,
-    /// Use exactly these notes, in this order — typically chosen from
-    /// [`ZoneSequencer::channel_wallet`](super::ZoneSequencer::channel_wallet).
-    Explicit(Vec<NoteId>),
-}
-
 /// A tx reported in a [`ChannelUpdate`]'s `adopted`/`orphaned`.
 ///
 /// Variants mirror the submission flows, so an orphaned entry is recovered with
 /// the method that produced it (the SDK fills a fresh `parent_msg` each time):
 /// - [`ChannelUpdateTx::Inscription`] →
 ///   [`publish`](super::SequencerHandle::publish) with `info.payload`.
-/// - [`ChannelUpdateTx::AtomicWithdraw`] →
-///   [`publish_atomic_withdraw`](super::SequencerHandle::publish_atomic_withdraw)
-///   with `info.inscription.payload` and `WithdrawArg { outputs: info.outputs
-///   }`.
-/// - [`ChannelUpdateTx::PinDeposit`] →
-///   [`publish_pin_deposit`](super::SequencerHandle::publish_pin_deposit) with
-///   `info.inscription.payload` and `info.consumed_notes`, which re-creates the
-///   notes 1:1; `info.outputs` shows whether the original did.
 /// - [`ChannelUpdateTx::Config`] / [`ChannelUpdateTx::Custom`] →
 ///   caller-recovered; the SDK cannot re-sign a multi-sig config or rebuild a
 ///   custom tx, so it never auto-resubmits them.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing would change the public shape of every channel update"
+)]
 pub enum ChannelUpdateTx {
     /// A published message.
     Inscription(InscriptionInfo),
-    /// An atomic inscription+withdraw bundle.
-    AtomicWithdraw(AtomicWithdrawInfo),
-    /// An atomic inscription+transfer bundle pinning an observed deposit.
-    PinDeposit(PinDepositInfo),
     /// A config-only tx (a single `ChannelConfig` op) on the config lineage.
     /// Caller-recovered, like [`Self::Custom`] — never auto-resubmitted.
     Config(SignedOps<Unverified, StandardMode>),
-    /// A tx shape the SDK cannot produce (bundled deposits, multi-inscribe,
-    /// other custom-built txs), reported whole as a unit.
+    /// A tx shape the SDK cannot produce (an inscription bundled with other
+    /// channel ops, multi-inscribe, other custom-built txs), reported whole
+    /// as a unit.
     Custom(SignedOps<Unverified, StandardMode>),
 }
 
@@ -378,8 +241,6 @@ impl ChannelUpdateTx {
     pub fn tx_hash(&self) -> TxHash {
         match self {
             Self::Inscription(i) => i.tx_hash,
-            Self::AtomicWithdraw(a) => a.tx_hash,
-            Self::PinDeposit(a) => a.tx_hash,
             Self::Config(tx) | Self::Custom(tx) => tx.hash(),
         }
     }
@@ -391,8 +252,6 @@ impl ChannelUpdateTx {
     pub const fn inscription(&self) -> Option<&InscriptionInfo> {
         match self {
             Self::Inscription(i) => Some(i),
-            Self::AtomicWithdraw(a) => Some(&a.inscription),
-            Self::PinDeposit(a) => Some(&a.inscription),
             Self::Config(_) | Self::Custom(_) => None,
         }
     }
@@ -407,11 +266,6 @@ impl ChannelUpdateTx {
 pub struct FundingConfig {
     /// The node wallet key that pays transaction fees.
     pub funding_pk: ZkPublicKey,
-    /// Where an atomic withdraw's transfer change (the overpay beyond the
-    /// withdrawn amount, plus any swept dust) is sent. `None` routes change
-    /// back to [`Self::funding_pk`]; set it to keep the funding key from
-    /// doubling as an implicit custody destination for channel change.
-    pub change_pk: Option<ZkPublicKey>,
     /// Absolute hard cap on the fee of a single funded transaction.
     pub max_tx_fee: GasCost,
     /// Percentage of the final mandatory fee reserved as a priority reserve
@@ -510,18 +364,16 @@ pub enum Error {
     #[error("network error: {0}")]
     Network(String),
     /// The channel moved under the submission: the position it chains on
-    /// already has a pending continuation, or, for a prepared bundle, the
-    /// config (keys/threshold the signatures were collected under) or the
-    /// message tip changed since prepare. Recoverable: re-prepare on the
-    /// channel's current state and re-collect signatures.
+    /// already has a pending continuation, or, for a prepared config, the
+    /// config (keys/threshold the signatures were collected under) changed
+    /// since prepare. Recoverable: re-prepare on the channel's current state
+    /// and re-collect signatures.
     #[error("channel state changed: {0}")]
     ChannelStateChanged(String),
-    /// The channel state is unchanged since prepare, yet the bundle's
-    /// signatures would never verify on the ledger: the bundled inscription
-    /// was signed by another sequencer, or the collected set is malformed
-    /// (wrong count, index outside the accredited keys, or a signature that
-    /// fails against its key). Not recoverable by retrying.
-    #[error("bundle signatures rejected: {0}")]
+    /// The collected signatures would never verify on the ledger: wrong
+    /// count for the threshold, an index outside the accredited keys, or a
+    /// signature that fails against its key. Not recoverable by retrying.
+    #[error("signatures rejected: {0}")]
     InvalidMultiSig(String),
     /// The tx breaks the limits of the node's current era: its size, or the
     /// data of one of its ops. Not recoverable by retrying as is.
@@ -560,15 +412,10 @@ pub enum Event {
         checkpoint: SequencerCheckpoint,
         channel_update: ChannelUpdate,
         /// Channel deposits observed in the blocks this event covers, in
-        /// block and op order. Surfaced non-finalized so a consumer can pin a
-        /// deposit without waiting for finalization, via
-        /// [`publish_pin_deposit`](super::SequencerHandle::publish_pin_deposit).
+        /// block and op order, surfaced before finalization.
         ///
         /// Observations, not view: reconcile against branch state, a branch
-        /// change can re-surface the same deposit or reorg it out. Pin a
-        /// deposit only while it is on the current branch and no bundle
-        /// consuming it is in flight; the pin's transfer consumes the
-        /// deposited note, so it can only land where the deposit is.
+        /// change can re-surface the same deposit or reorg it out.
         deposits: Vec<DepositInfo>,
         finalized: Vec<FinalizedTx>,
     },
@@ -621,9 +468,9 @@ pub enum ChannelUpdate {
         /// consumer state at publish time and don't echo back.
         adopted: Vec<ChannelUpdateTx>,
     },
-    /// Entries left the view: a competing entry took their parent, a
-    /// competing spend took a bundle's inputs, or a config change invalidated
-    /// the pending tail. `orphaned` is never empty.
+    /// Entries left the view: a competing entry took their parent, or a
+    /// config change invalidated the pending tail. `orphaned` is never
+    /// empty.
     Conflict {
         /// The non-finalized view at the new tip minus `adopted`, in lineage
         /// order: mined entries from LIB to the fork point, then the pending
@@ -736,53 +583,13 @@ pub struct InscriptionInfo {
     pub signer: Option<UnverifiedEd25519PublicKey>,
 }
 
-/// A channel withdraw observed on chain or bundled in a pending atomic tx.
+/// A channel withdraw observed on chain.
 #[derive(Debug, Clone)]
 pub struct WithdrawInfo {
-    /// Transaction hash that contained this withdraw op. For bundled
-    /// withdraws inside [`AtomicWithdrawInfo`] this equals the bundle's
-    /// `tx_hash`; for standalone withdraws surfaced via
-    /// [`FinalizedOp::Withdraw`] this is the source tx.
+    /// Transaction hash that contained this withdraw op.
     pub tx_hash: TxHash,
     /// The withdraw op (`channel_id`, inputs).
     pub op: ChannelWithdrawOp,
-}
-
-/// An inscription bundled atomically with one or more withdraws in a single
-/// `MantleTx`. All ops in this tx adopt/orphan/finalize as a unit.
-#[derive(Debug, Clone)]
-pub struct AtomicWithdrawInfo {
-    /// Transaction hash of the bundled `MantleTx`.
-    pub tx_hash: TxHash,
-    /// The inscription op carried by the bundle.
-    pub inscription: InscriptionInfo,
-    /// The withdraw ops carried by the bundle, in tx order.
-    pub withdraws: Vec<WithdrawInfo>,
-    /// The recipient notes the bundle releases (the transfer outputs the
-    /// withdraw consumes, change excluded). Enough to re-issue the bundle from
-    /// its orphan report as a single [`WithdrawArg`] — the note IDs in
-    /// `withdraws[i].op.inputs` alone can't recover the recipient value + key.
-    pub outputs: Outputs,
-}
-
-/// An inscription bundled atomically with a channel transfer that consumes an
-/// observed deposited note, in a single `MantleTx`. The transfer makes the
-/// inscription conditional on the deposit being on chain: if the deposit is not
-/// present the consumed note does not exist, the transfer fails, and the whole
-/// tx (inscription included) fails. All ops adopt/orphan/finalize as a unit.
-#[derive(Debug, Clone)]
-pub struct PinDepositInfo {
-    /// Transaction hash of the bundled `MantleTx`.
-    pub tx_hash: TxHash,
-    /// The inscription op carried by the bundle.
-    pub inscription: InscriptionInfo,
-    /// The channel notes the bundled transfer consumes (the deposit being
-    /// pinned). Recovering an orphaned bundle re-supplies these.
-    pub consumed_notes: Inputs,
-    /// The notes the bundled transfer re-creates, in op order. A
-    /// `publish_pin_deposit` bundle re-creates `consumed_notes` 1:1; a
-    /// custom-built one may not.
-    pub outputs: Outputs,
 }
 
 /// A channel deposit observed in an L1 block.
@@ -855,49 +662,6 @@ pub struct ChannelWalletView {
     pub unfinalized: Vec<ChannelNote>,
 }
 
-/// A tx enqueued for posting and surfaced as a publish return value or in
-/// orphan payloads.
-///
-/// Either our own pending publish (inscription / atomic withdraw bundle), or
-/// a pending bundle reconstructed on checkpoint resume. Returned from publish
-/// methods and carried by [`ChannelUpdateTx`] adjacent contexts. The "pending"
-/// framing reflects that the tx has been accepted into local pending state
-/// and queued for posting, not that the node has accepted it yet — see
-/// [`PublishResult`].
-#[derive(Debug, Clone)]
-pub enum PendingTx {
-    /// A plain inscription published via `publish`.
-    Inscription(InscriptionInfo),
-    /// A bundled inscription+withdraw(s) published via
-    /// `publish_atomic_withdraw`.
-    AtomicWithdraw(AtomicWithdrawInfo),
-    /// A bundled inscription+transfer pinning an observed deposit,
-    /// published via `publish_pin_deposit`.
-    PinDeposit(PinDepositInfo),
-}
-
-impl PendingTx {
-    /// The tx hash for this entry.
-    #[must_use]
-    pub const fn tx_hash(&self) -> TxHash {
-        match self {
-            Self::Inscription(i) => i.tx_hash,
-            Self::AtomicWithdraw(a) => a.tx_hash,
-            Self::PinDeposit(a) => a.tx_hash,
-        }
-    }
-
-    /// The inscription info for this entry.
-    #[must_use]
-    pub const fn inscription(&self) -> &InscriptionInfo {
-        match self {
-            Self::Inscription(i) => i,
-            Self::AtomicWithdraw(a) => &a.inscription,
-            Self::PinDeposit(a) => &a.inscription,
-        }
-    }
-}
-
 /// A finalized Mantle tx that touched our channel.
 ///
 /// Carries the channel-relevant ops in on-chain execution order. Atomicity
@@ -924,9 +688,7 @@ pub enum FinalizedOp {
     /// A finalized L1 deposit on the channel, with `amount` populated from
     /// the chain events API.
     Deposit(DepositInfo),
-    /// A withdraw op on the channel — standalone or part of an atomic
-    /// inscription+withdraw bundle (the bundling is implicit via the parent
-    /// [`FinalizedTx::tx_hash`]).
+    /// A withdraw op on the channel.
     Withdraw(WithdrawInfo),
     /// A config on the channel, with the keys and rules it set.
     /// `parent_msg`/`this_msg` are config-lineage ids, not message-lineage
@@ -944,18 +706,18 @@ mod tests {
     use lb_core::mantle::{
         Op,
         channel::{SlotTimeframe, SlotTimeout},
-        ledger::{BoundedInputs, NoteId, Outputs},
+        ledger::{BoundedInputs, NoteId},
         ops::channel::{
-            ChannelId, MsgId, VerifiedChannelKeys, channel_transfer::ChannelTransferOp,
-            config::ChannelConfigOp, inscribe::Inscription, withdraw::ChannelWithdrawOp,
+            ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp,
+            withdraw::ChannelWithdrawOp,
         },
         traits::Hashable as _,
-        transactions::{MantleTxBuilder, Ops, TxList},
+        transactions::{Ops, TxList},
     };
     use lb_groth16::Fr;
     use lb_key_management_system_service::keys::{Ed25519Key, Ed25519PublicKey};
 
-    use super::{Error, PreparedAtomicBundle, PreparedBundleKind, PreparedChannelConfig};
+    use super::{Error, PreparedChannelConfig};
     use crate::{sequencer::tx_builder::sign_prepared, test_support::FORK_DIGEST};
 
     /// The signing payload the SDK derives for `ops`.
@@ -1087,49 +849,5 @@ mod tests {
             prepared.sign_with(&signer),
             Err(Error::Network(_))
         ));
-    }
-
-    /// A co-signer handed the whole bundle reads the ops and signs only their
-    /// hash.
-    #[test]
-    fn bundle_exposes_its_ops_and_signs_only_their_hash() {
-        let signer = Ed25519Key::from_bytes(&[5; 32]);
-        let accredited_keys = vec![signer.public_key().into_unverified()];
-        let pinned = NoteId::from(Fr::from(1u64));
-        let transfer = Op::ChannelTransfer(ChannelTransferOp {
-            channel_id: ChannelId::from([7; 32]),
-            inputs: BoundedInputs::from(pinned).into(),
-            outputs: Outputs::empty(),
-        });
-        let tx = Ops::new(FORK_DIGEST, TxList::new_unchecked(vec![transfer.clone()]));
-        let kind = PreparedBundleKind::PinDeposit {
-            consumed_notes: BoundedInputs::from(pinned).into(),
-            outputs: Outputs::empty(),
-        };
-        let bundle = |sign_payload: Vec<u8>| PreparedAtomicBundle {
-            tx: tx.clone(),
-            transfer_proof: None,
-            pre_fund: MantleTxBuilder::new(),
-            inscribe_sig: signer.sign_payload(b"inscription"),
-            parent: MsgId::root(),
-            msg_id: MsgId::root(),
-            inscribe: Inscription::new_unchecked(b"pin".to_vec()),
-            signer: signer.public_key(),
-            kind: kind.clone(),
-            sign_payload,
-            accredited_keys: accredited_keys.clone(),
-            signing_threshold: 1,
-        };
-
-        let honest = bundle(payload_of(&tx));
-        assert_eq!(honest.tx().iter().collect::<Vec<_>>(), vec![&transfer]);
-        assert!(honest.transfer_proof().is_none());
-        honest
-            .sign_with(&signer)
-            .expect("the payload is the hash of the ops");
-
-        // The same ops shown, a payload for some other tx to sign.
-        let forged = bundle(vec![0xab; 32]);
-        assert!(matches!(forged.sign_with(&signer), Err(Error::Network(_))));
     }
 }
