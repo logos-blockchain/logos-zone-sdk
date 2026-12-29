@@ -2789,3 +2789,177 @@ fn parent_first_pulls_a_parent_ahead_of_its_child() {
     let hashes: Vec<TxHash> = ordered.iter().map(ChannelUpdateTx::tx_hash).collect();
     assert_eq!(hashes, expected);
 }
+
+/// A deposit of its own block, its op id, and the block's events.
+fn deposit_block(
+    ch: ChannelId,
+    id: u8,
+    parent: u8,
+    slot: u64,
+) -> (ApiBlock, lb_core::events::Events, Hash) {
+    let op = deposit_op(ch, u32::from(id), Metadata::new_unchecked(vec![id]));
+    let tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(op.clone())]);
+    let note = DepositNote {
+        note_id: NoteId::from(Fr::from(1000 + u64::from(id))),
+        value: 50,
+        pk: lb_key_management_system_service::keys::ZkPublicKey::from(Fr::from(7u64)),
+    };
+    let events = deposit_event(&tx, &op, 50, vec![note]);
+    (api_block(id, parent, slot, vec![tx]), events, op.op_id())
+}
+
+/// The deposits and inscriptions finalized, in order.
+fn finalized_ids(items: &[FinalizedTx]) -> (Vec<Hash>, Vec<MsgId>) {
+    let ops = || items.iter().flat_map(|item| item.ops.iter());
+    (
+        ops()
+            .filter_map(|op| match op {
+                FinalizedOp::Deposit(deposit) => Some(deposit.op_id),
+                _ => None,
+            })
+            .collect(),
+        ops()
+            .filter_map(|op| match op {
+                FinalizedOp::Inscription(inscription) => Some(inscription.this_msg),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// G(0) <- B1 <- B2 (deposit) <- B3 (inscription) <- B4, all final once B5 is
+/// live. The range leaves out `left_out`, and `lost` isn't served by id either.
+async fn finalize_with_gaps(
+    left_out: &[u8],
+    lost: &[u8],
+) -> (Result<BlockEventResult, Error>, Slot, Hash, MsgId) {
+    let ch = ChannelId::from([0u8; 32]);
+    let (b2, events, deposit) = deposit_block(ch, 2, 1, 2);
+    let (inscription, tx) = ins(ch, MsgId::root(), b"a");
+    let blocks = [
+        api_block(1, 0, 1, Vec::new()),
+        b2,
+        api_block(3, 2, 3, vec![tx]),
+        api_block(4, 3, 4, Vec::new()),
+        api_block(5, 4, 5, Vec::new()),
+    ];
+    let is_in =
+        |ids: &[u8], block: &ApiBlock| ids.iter().any(|id| block.header.id == header_id(*id));
+    let node = MockNode {
+        blocks: blocks.iter().filter(|b| !is_in(lost, b)).cloned().collect(),
+        immutable: blocks
+            .iter()
+            .filter(|b| !is_in(left_out, b))
+            .cloned()
+            .collect(),
+        events: HashMap::from([(header_id(2), events)]),
+        ..MockNode::default()
+    };
+    let mut state = Some(TxState::new(header_id(0), MsgId::root()));
+    let mut lib_slot = Slot::genesis();
+    let event = ProcessedBlockEvent {
+        lib: header_id(4),
+        lib_slot: 4.into(),
+        ..live_event(&blocks[4])
+    };
+    let result = handle_block_event(&event, &mut state, &mut None, &mut lib_slot, ch, &node).await;
+    (result, lib_slot, deposit, inscription)
+}
+
+#[tokio::test]
+async fn a_final_block_left_out_of_its_range_is_read_by_id() {
+    for left_out in [&[][..], &[1], &[2], &[3], &[4], &[2, 3], &[1, 2, 3, 4]] {
+        let (result, lib_slot, deposit, inscription) = finalize_with_gaps(left_out, &[]).await;
+        let finalized = finalized_ids(&result.expect("the event processes").finalized_items);
+        assert_eq!(
+            finalized,
+            (vec![deposit], vec![inscription]),
+            "{left_out:?}"
+        );
+        assert_eq!(lib_slot, 4.into());
+    }
+}
+
+#[tokio::test]
+async fn a_final_block_the_node_lost_fails_the_event() {
+    for lost in [1, 2, 3, 4] {
+        let (result, lib_slot, ..) = finalize_with_gaps(&[lost], &[lost]).await;
+        assert!(matches!(result, Err(Error::Network(_))), "block {lost}");
+        assert_eq!(lib_slot, Slot::genesis(), "the slots are read again");
+    }
+}
+
+/// A backfill batch doesn't know the block it should end with, so one missing
+/// from its top shows with the next batch.
+#[tokio::test]
+async fn a_block_left_out_of_a_batch_comes_with_the_next() {
+    let ch = ChannelId::from([0u8; 32]);
+    let (b3, events, deposit) = deposit_block(ch, 3, 2, 9);
+    let blocks = vec![
+        api_block(1, 0, 3, Vec::new()),
+        api_block(2, 1, 6, Vec::new()),
+        b3,
+        api_block(4, 3, 14, Vec::new()),
+    ];
+    let node = MockNode {
+        immutable: blocks
+            .iter()
+            .filter(|b| b.header.id != header_id(3))
+            .cloned()
+            .collect(),
+        blocks,
+        events: HashMap::from([(header_id(3), events)]),
+        ..MockNode::default()
+    };
+    // From a checkpoint, then from a cold start, where the state is at the LIB
+    // the node has.
+    for (start, from) in [(1, 4), (4, 0)] {
+        let mut state = TxState::new(header_id(start), MsgId::root());
+        let mut found = Vec::new();
+        for (from, to) in [(from, 10), (11, 20)] {
+            let batch = fetch_and_process_blocks(&mut state, from, to, ch, &node).await;
+            found.push(finalized_ids(&batch.expect("the batch processes").items).0);
+        }
+        assert_eq!(found, [vec![], vec![deposit]], "from slot {from}");
+    }
+}
+
+/// Batches with no block leave a cold start where it was.
+#[tokio::test]
+async fn a_cold_start_passes_empty_batches() {
+    let ch = ChannelId::from([0u8; 32]);
+    let (b1, events, deposit) = deposit_block(ch, 1, 0, 25);
+    let b2 = api_block(2, 1, 26, Vec::new());
+    let node = MockNode {
+        immutable: vec![b1.clone(), b2.clone()],
+        blocks: vec![b1, b2],
+        events: HashMap::from([(header_id(1), events)]),
+        ..MockNode::default()
+    };
+    let mut state = TxState::new(header_id(2), MsgId::root());
+    for (from, to, expected) in [(0, 10, vec![]), (11, 20, vec![]), (21, 30, vec![deposit])] {
+        let batch = fetch_and_process_blocks(&mut state, from, to, ch, &node).await;
+        assert_eq!(finalized_ids(&batch.expect("processes").items).0, expected);
+    }
+}
+
+/// A finalized block of a chain without the last one processed is refused.
+#[tokio::test]
+async fn finalized_blocks_of_another_chain_are_refused() {
+    let ch = ChannelId::from([0u8; 32]);
+    // G(0) <- B1 <- B2 processed; served: G(0) <- B1 <- B7 <- B8.
+    let b8 = api_block(8, 7, 8, Vec::new());
+    let node = MockNode {
+        blocks: vec![
+            api_block(1, 0, 1, Vec::new()),
+            api_block(2, 1, 5, Vec::new()),
+            api_block(7, 1, 4, Vec::new()),
+        ],
+        immutable: vec![b8],
+        ..MockNode::default()
+    };
+    let mut state = TxState::new(header_id(2), MsgId::root());
+    let batch = fetch_and_process_blocks(&mut state, 6, 10, ch, &node).await;
+    assert!(matches!(batch, Err(Error::Network(_))));
+    assert_eq!(state.lib(), header_id(2));
+}

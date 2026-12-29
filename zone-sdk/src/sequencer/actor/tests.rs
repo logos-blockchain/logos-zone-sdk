@@ -435,6 +435,7 @@ async fn drive_stale_publish(
     // The second connection is gated behind `up` so the publish is in
     // before the LIB advances age it.
     let node = MockNode {
+        immutable: vec![b1.clone(), b2.clone()],
         up: Some(up_rx),
         funding_priority_fees: Some(fees_tx),
         scripts: scripts(vec![
