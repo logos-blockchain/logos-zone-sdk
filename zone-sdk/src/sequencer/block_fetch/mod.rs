@@ -763,9 +763,7 @@ where
     while Some(next) != end && above > 0 {
         let Some(block) = fetch_finalized_block(next, node).await? else {
             if end.is_none() {
-                // The node keeps no body of genesis, the usual case. Nothing
-                // tells it from a block both missing and not indexed.
-                debug!(target: TARGET, "No block {next} under the first one read, taken for genesis");
+                check_taken_for_genesis(next, above, node).await?;
                 break;
             }
             return Err(missing_finalized_block(next));
@@ -810,6 +808,27 @@ where
         )));
     }
     Ok(block)
+}
+
+/// Fails unless `id`, under a block at slot `above` and with no body on the
+/// node, can be genesis.
+///
+/// The node keeps no body of genesis, so one is no surprise there. A lost block
+/// looks the same, but has blocks under it. Only when every one of those is
+/// left out of the range as well does nothing tell.
+pub(super) async fn check_taken_for_genesis<Node>(
+    id: HeaderId,
+    above: u64,
+    node: &Node,
+) -> Result<(), Error>
+where
+    Node: adapter::Node + Sync,
+{
+    if above > 0 && !fetch_finalized_range(0, above - 1, node).await?.is_empty() {
+        return Err(missing_finalized_block(id));
+    }
+    debug!(target: TARGET, "No block {id} and none under slot {above}, taken for genesis");
+    Ok(())
 }
 
 pub(super) fn missing_finalized_block(id: HeaderId) -> Error {

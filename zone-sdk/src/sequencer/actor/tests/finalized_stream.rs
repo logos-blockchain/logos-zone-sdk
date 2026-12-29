@@ -494,3 +494,24 @@ async fn missing_evidence_holds_the_stream_until_it_is_back() {
         }
     }
 }
+
+/// A cold start has no block it knows to end at, only that the node keeps no
+/// body of genesis. A lost block with others under it is not genesis.
+#[tokio::test]
+async fn a_cold_start_takes_no_lost_block_for_genesis() {
+    let chain = Chain::main();
+    for width in WIDTHS {
+        for missing in [2, 3, 4, LIB] {
+            let case = format!("block {missing}, width {width}");
+            let mut store = Store::default();
+            let node = chain.node(&[missing]);
+            node.lost.lock().unwrap().insert(header_id(missing));
+            let mut sequencer = store.start(&node, width);
+            assert!(!store.run(&mut sequencer, 25).await, "{case}");
+            assert_eq!((&store.items[..], store.lib()), (&[][..], None), "{case}");
+            node.lost.lock().unwrap().clear();
+            assert!(store.run(&mut sequencer, 200).await, "{case}");
+            assert_eq!(store.items, chain.items(), "{case}");
+        }
+    }
+}

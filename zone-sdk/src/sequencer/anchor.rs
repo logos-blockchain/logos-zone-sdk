@@ -5,13 +5,11 @@ use std::collections::HashMap;
 
 use lb_common_http_client::Slot;
 use lb_core::header::HeaderId;
-use tracing::debug;
 
 use super::{
-    TARGET,
     block_fetch::{
-        ReportedBlock, fetch_finalized_block, fetch_finalized_range, inconsistent,
-        missing_finalized_block,
+        ReportedBlock, check_taken_for_genesis, fetch_finalized_block, fetch_finalized_range,
+        inconsistent, missing_finalized_block,
     },
     types::Error,
 };
@@ -105,9 +103,7 @@ impl Anchor {
                 None => match fetch_finalized_block(next, node).await? {
                     Some(block) => block,
                     None if self.known.is_none() && next != self.lib.id => {
-                        // Genesis, the usual case. Nothing tells it from a block
-                        // both missing and not indexed.
-                        debug!(target: TARGET, "No block {next} under slot {above}, taken for genesis");
+                        check_taken_for_genesis(next, above, node).await?;
                         break true;
                     }
                     None => return Err(missing_finalized_block(next)),

@@ -3679,11 +3679,12 @@ mod backfill_reaches_the_lib {
                         ids.is_empty() || ids == [vec![LIB_DEPOSIT]],
                         "{case}: {ids:?}"
                     );
-                    // A warm walk finds the block it needs lost before anything goes
-                    // out; a cold one can take it for genesis.
-                    if lost.is_some() && !case.ends_with("cold true") {
+                    // The walk finds the block it needs lost before anything goes
+                    // out, and the ranges show that it is not genesis.
+                    if lost.is_some() {
                         assert_eq!(ids, Vec::<Vec<u8>>::new(), "{case}");
-                        assert_eq!(durable(&sequencer), (header_id(0), 0), "{case}");
+                        let lib = sequencer.checkpoint().map(|checkpoint| checkpoint.lib);
+                        assert!(lib.is_none_or(|lib| lib == header_id(0)), "{case}");
                     }
                 }
             }
