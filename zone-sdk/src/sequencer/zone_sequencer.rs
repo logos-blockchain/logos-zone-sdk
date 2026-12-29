@@ -34,8 +34,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     TARGET,
+    anchor::Anchor,
     backfill::EraLimits,
-    block_fetch::{ReportedLib, channel_configs, channel_inscriptions, classify_channel_tx},
+    block_fetch::{ReportedBlock, channel_configs, channel_inscriptions, classify_channel_tx},
     block_states::{ChannelTxKind, SharedTx},
     channel_wallet::select_channel_notes,
     client::SequencerClient,
@@ -168,8 +169,11 @@ pub struct ZoneSequencer<Node> {
     // Incremental backfill state — processes one batch per next_event() call
     pub(super) backfill_from: Option<Slot>,
     pub(super) backfill_to: Option<Slot>,
-    /// The LIB the backfill has to reach before it is complete.
-    pub(super) backfill_lib: Option<ReportedLib>,
+    /// The walk from the LIB down that comes before any batch.
+    pub(super) backfill_anchor: Option<Anchor>,
+    /// The block each batch that has one ends with, the last batch first.
+    pub(super) backfill_batch_ends: Vec<ReportedBlock>,
+    pub(super) backfill_anchor_failures: u32,
     pub(super) state_lib: StateLib,
     // True on cold start (no checkpoint), false otherwise. Tells
     // `setup_backfill_range` to include the genesis slot in the first
@@ -390,7 +394,9 @@ where
             turn_boundary: None,
             backfill_from: None,
             backfill_to: None,
-            backfill_lib: None,
+            backfill_anchor: None,
+            backfill_batch_ends: Vec::new(),
+            backfill_anchor_failures: 0,
             state_lib,
             backfill_from_genesis,
             event_tx,

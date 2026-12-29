@@ -15,7 +15,11 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     TARGET,
-    block_fetch::{ReportedLib, fetch_and_process_blocks, fetch_finalized_block, landed_msg_ids},
+    anchor::{Anchor, Batches},
+    block_fetch::{
+        FetchedBatch, ReportedBlock, fetch_and_process_blocks, fetch_finalized_block,
+        landed_msg_ids,
+    },
     slot_clock::SlotClock,
     state::{TxLimits, TxState},
     types::{ChannelUpdate, Error, Event, FinalizedOp},
@@ -29,6 +33,10 @@ pub(super) struct EraLimits {
     pub era: Era,
     pub limits: TxLimits,
 }
+
+/// Failures in a row before the walk to the LIB starts over from the one the
+/// node has then.
+const ANCHOR_ATTEMPTS: u32 = 3;
 
 impl<Node> ZoneSequencer<Node>
 where
@@ -46,7 +54,12 @@ where
         let from_u64: u64 = from.into();
         let to_u64: u64 = to.into();
 
-        if from_u64 > to_u64 && self.backfill_lib.is_none() {
+        if self.backfill_anchor.is_some() {
+            self.walk_anchor().await;
+            return Some(None);
+        }
+
+        if from_u64 > to_u64 && self.backfill_batch_ends.is_empty() {
             // Backfill exhausted — a previous batch reached the LIB.
             self.backfill_from = None;
             self.backfill_to = None;
@@ -54,21 +67,7 @@ where
         }
 
         let batch_end = (from_u64 + self.config.backfill_batch_slots).min(to_u64);
-        // The last batch has to end with the LIB, the ones before it end with
-        // blocks nothing names. What is missing there comes with the next.
-        let lib = self.backfill_lib.filter(|_| batch_end == to_u64);
-        let mut is_unread = self.state_lib == StateLib::Unread;
-        let batch = match fetch_and_process_blocks(
-            self.state.as_mut().unwrap(),
-            &mut is_unread,
-            from_u64,
-            batch_end,
-            lib,
-            self.channel_id,
-            &self.node,
-        )
-        .await
-        {
+        let batch = match self.read_batch(from_u64, batch_end).await {
             Ok(b) => b,
             Err(e) => {
                 error!(
@@ -84,13 +83,7 @@ where
             }
         };
 
-        if !is_unread {
-            self.state_lib = StateLib::Processed;
-        }
         self.backfill_from = Some(Slot::from(batch_end + 1));
-        if lib.is_some() {
-            self.backfill_lib = None;
-        }
 
         // Advance the channel-tip marker using the last inscription in the
         // batch. Deposits / withdraws don't have a `this_msg` lineage.
@@ -148,6 +141,11 @@ where
         }
 
         self.lib_slot = Slot::from(batch_end);
+        if self.state_lib != StateLib::Processed {
+            // The state's LIB isn't one read yet, and a checkpoint would tell
+            // that it is.
+            return Some(None);
+        }
 
         let Some(checkpoint) = self.publish_checkpoint() else {
             return Some(None);
@@ -164,6 +162,59 @@ where
             finalized: batch.items,
         });
         Some(self.buffered_events.pop_front())
+    }
+
+    /// Reads and applies the blocks of one batch. It ends with a block shown to
+    /// be under the LIB, and one with no such block is empty.
+    async fn read_batch(&mut self, from: u64, to: u64) -> Result<FetchedBatch, Error> {
+        let Some(last) = self
+            .backfill_batch_ends
+            .last()
+            .copied()
+            .filter(|end| u64::from(end.slot) <= to)
+        else {
+            return Ok(FetchedBatch::default());
+        };
+        let state = self.state.as_mut().expect("backfill has a state");
+        let known = (self.state_lib == StateLib::Processed).then(|| state.lib());
+        let batch =
+            fetch_and_process_blocks(state, known, from, to, last, self.channel_id, &self.node)
+                .await?;
+        self.backfill_batch_ends.pop();
+        self.state_lib = StateLib::Processed;
+        Ok(batch)
+    }
+
+    /// Walks one batch down from the LIB. After a few failures in a row the
+    /// backfill is set up again: the node may be another one by now.
+    async fn walk_anchor(&mut self) {
+        let Some(anchor) = self.backfill_anchor.as_mut() else {
+            return;
+        };
+        match anchor.walk_batch(&self.node).await {
+            Ok(false) => self.backfill_anchor_failures = 0,
+            Ok(true) => {
+                self.backfill_anchor_failures = 0;
+                if anchor.is_at_genesis() {
+                    self.state_lib = StateLib::Processed;
+                }
+                self.backfill_batch_ends = anchor.take_batch_ends();
+                self.backfill_anchor = None;
+                self.backfill_from_genesis = false;
+            }
+            Err(e) => {
+                error!(target: TARGET, "The backfill can't be linked to the LIB yet: {e}");
+                self.backfill_anchor_failures += 1;
+                if self.backfill_anchor_failures >= ANCHOR_ATTEMPTS {
+                    self.backfill_anchor_failures = 0;
+                    self.backfill_anchor = None;
+                    self.backfill_from = None;
+                    self.backfill_to = None;
+                    self.blocks_stream = None;
+                }
+                self.wait_reconnect_delay().await;
+            }
+        }
     }
 
     /// Ensure the blocks stream is connected. Returns `false` if not yet
@@ -355,10 +406,19 @@ where
             Ok(None) => true,
             Ok(Some((start, lib))) => {
                 debug!(target: TARGET, "Starting incremental backfill from slot {start} to {lib:?}");
-                self.backfill_from_genesis = false;
+                let batches = Batches {
+                    from: start,
+                    width: self.config.backfill_batch_slots + 1,
+                };
+                let known = self
+                    .state
+                    .as_ref()
+                    .filter(|_| self.state_lib == StateLib::Processed)
+                    .map(TxState::lib);
+                self.backfill_anchor = Some(Anchor::new(lib, batches, known));
+                self.backfill_batch_ends.clear();
                 self.backfill_from = Some(Slot::from(start));
                 self.backfill_to = Some(lib.slot);
-                self.backfill_lib = Some(lib);
                 false
             }
             Err(e) => {
@@ -373,14 +433,14 @@ where
 
     /// The slot to backfill from and the LIB to reach, `None` when the LIB is
     /// the last block processed.
-    async fn find_backfill_range(&mut self) -> Result<Option<(u64, ReportedLib)>, Error> {
+    async fn find_backfill_range(&mut self) -> Result<Option<(u64, ReportedBlock)>, Error> {
         let info = self
             .node
             .consensus_info()
             .await
             .map_err(|e| Error::Network(format!("failed to fetch consensus info: {e}")))?
             .cryptarchia_info;
-        let lib = ReportedLib {
+        let lib = ReportedBlock {
             id: info.lib,
             slot: info.lib_slot,
         };
@@ -407,7 +467,12 @@ where
 
     /// Finds out whether a checkpoint restored is from a cold start that had
     /// processed no block yet: its LIB is then one the node had, still to be
-    /// read. One that holds anything read from the chain is not.
+    /// read. No version writes such a checkpoint any more.
+    ///
+    /// One that holds anything of the channel is not. For one that holds
+    /// nothing only the slot of its LIB block tells. Without that block it is an
+    /// error: reading on could pass over blocks, and reading from genesis would
+    /// report a history twice whose notes are all spent.
     async fn find_unread_lib(&mut self) -> Result<(), Error> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
@@ -417,14 +482,17 @@ where
         }
         let is_processed = if self.lib_slot == Slot::genesis() {
             true
-        } else if let Some(block) = fetch_finalized_block(state.lib(), &self.node).await? {
-            block.header.slot <= self.lib_slot
         } else {
-            // It can't be told, and reading a history again that had nothing
-            // of the channel is harmless.
-            self.lib_slot = Slot::genesis();
-            self.backfill_from_genesis = true;
-            false
+            let lib = state.lib();
+            let block = fetch_finalized_block(lib, &self.node)
+                .await?
+                .ok_or_else(|| {
+                    Error::Network(format!(
+                        "the node has no block {lib}, the LIB of a checkpoint with nothing of the \
+                         channel in it, so what was read before can't be told"
+                    ))
+                })?;
+            block.header.slot <= self.lib_slot
         };
         self.state_lib = if is_processed {
             StateLib::Processed

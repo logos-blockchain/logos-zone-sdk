@@ -2889,63 +2889,6 @@ async fn a_final_block_the_node_lost_fails_the_event() {
     }
 }
 
-/// A backfill batch doesn't know the block it should end with, so one missing
-/// from its top shows with the next batch.
-#[tokio::test]
-async fn a_block_left_out_of_a_batch_comes_with_the_next() {
-    let ch = ChannelId::from([0u8; 32]);
-    let (b3, events, deposit) = deposit_block(ch, 3, 2, 9);
-    let blocks = vec![
-        api_block(1, 0, 3, Vec::new()),
-        api_block(2, 1, 6, Vec::new()),
-        b3,
-        api_block(4, 3, 14, Vec::new()),
-    ];
-    let node = MockNode {
-        immutable: blocks
-            .iter()
-            .filter(|b| b.header.id != header_id(3))
-            .cloned()
-            .collect(),
-        blocks,
-        events: HashMap::from([(header_id(3), events)]),
-        ..MockNode::default()
-    };
-    // From a checkpoint, then from a cold start, where the state is at the LIB
-    // the node has.
-    for (start, from, mut unread) in [(1, 4, false), (4, 0, true)] {
-        let mut state = TxState::new(header_id(start), MsgId::root());
-        let mut found = Vec::new();
-        for (from, to) in [(from, 10), (11, 20)] {
-            let batch =
-                fetch_and_process_blocks(&mut state, &mut unread, from, to, None, ch, &node).await;
-            found.push(finalized_ids(&batch.expect("the batch processes").items).0);
-        }
-        assert_eq!(found, [vec![], vec![deposit]], "from slot {from}");
-    }
-}
-
-/// Batches with no block leave a cold start where it was.
-#[tokio::test]
-async fn a_cold_start_passes_empty_batches() {
-    let ch = ChannelId::from([0u8; 32]);
-    let (b1, events, deposit) = deposit_block(ch, 1, 0, 25);
-    let b2 = api_block(2, 1, 26, Vec::new());
-    let node = MockNode {
-        immutable: vec![b1.clone(), b2.clone()],
-        blocks: vec![b1, b2],
-        events: HashMap::from([(header_id(1), events)]),
-        ..MockNode::default()
-    };
-    let mut state = TxState::new(header_id(2), MsgId::root());
-    let mut unread = true;
-    for (from, to, expected) in [(0, 10, vec![]), (11, 20, vec![]), (21, 30, vec![deposit])] {
-        let batch =
-            fetch_and_process_blocks(&mut state, &mut unread, from, to, None, ch, &node).await;
-        assert_eq!(finalized_ids(&batch.expect("processes").items).0, expected);
-    }
-}
-
 /// A finalized block of a chain without the last one processed is refused.
 #[tokio::test]
 async fn finalized_blocks_of_another_chain_are_refused() {
@@ -2962,7 +2905,12 @@ async fn finalized_blocks_of_another_chain_are_refused() {
         ..MockNode::default()
     };
     let mut state = TxState::new(header_id(2), MsgId::root());
-    let batch = fetch_and_process_blocks(&mut state, &mut false, 6, 10, None, ch, &node).await;
+    let end = ReportedBlock {
+        id: header_id(8),
+        slot: 8.into(),
+    };
+    let batch =
+        fetch_and_process_blocks(&mut state, Some(header_id(2)), 6, 10, end, ch, &node).await;
     assert!(matches!(batch, Err(Error::Network(_))));
     assert_eq!(state.lib(), header_id(2));
 }

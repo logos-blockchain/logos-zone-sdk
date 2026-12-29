@@ -93,7 +93,8 @@ pub struct MockNode {
     /// Successive `block_stream()` connections consume these; the last
     /// script is reused once the queue would run dry.
     pub scripts: Arc<Mutex<VecDeque<StreamScript>>>,
-    /// Served by `block()`, keyed by header id; unknown ids yield `None`.
+    /// Served by `block()`, keyed by header id, besides `immutable`; unknown
+    /// ids yield `None`.
     pub blocks: Vec<ApiBlock>,
     /// Blocks `block()` answers `None` for all the same.
     pub lost: Arc<Mutex<HashSet<HeaderId>>>,
@@ -343,7 +344,9 @@ impl adapter::Node for MockNode {
         if self.lost.lock().expect("mock lost lock").contains(&id) {
             return Ok(None);
         }
-        Ok(self.blocks.iter().find(|b| b.header.id == id).cloned())
+        // A block in a range is served by its id too.
+        let mut blocks = self.blocks.iter().chain(&self.immutable);
+        Ok(blocks.find(|b| b.header.id == id).cloned())
     }
 
     async fn block_events(

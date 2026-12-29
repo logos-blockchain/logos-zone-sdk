@@ -1996,7 +1996,7 @@ async fn cold_start_backfill_finalizes_configs_with_their_keys() {
 
 /// Cold start over finalized history that is empty but for a block at
 /// genesis and one deep in, as on a chain whose slots follow the wall clock.
-/// A wide `backfill_batch_slots` replays both inscriptions in a few node reads.
+/// Both inscriptions are replayed in a few node reads.
 #[tokio::test]
 async fn cold_start_backfill_reads_configured_batch_slots() {
     const LIB_SLOT: u64 = 1_000_000;
@@ -2067,8 +2067,9 @@ async fn cold_start_backfill_reads_configured_batch_slots() {
     while calls_rx.try_recv().is_ok() {
         reads += 1;
     }
-    // Slots `0..=LIB_SLOT`, `BATCH_SLOTS + 1` per batch (inclusive at both ends).
-    assert_eq!(reads, (LIB_SLOT + 1).div_ceil(BATCH_SLOTS + 1));
+    // The two batches with a block, each on the way down from the LIB and again
+    // to process it. The links pass over the slots between without a read.
+    assert_eq!(reads, 4);
 }
 
 /// The one finalized tx with `tx_hash` carries a single root inscription
@@ -3593,5 +3594,172 @@ mod backfill_reaches_the_lib {
         assert!(seen.ready);
         run(&mut sequencer).await;
         assert_eq!(durable(&sequencer), (header_id(3), 30));
+    }
+
+    /// The ranges serve a chain of their own, linked in itself and to what was
+    /// processed: G <- B11 (slot 9) <- B12 (slot 19), with a deposit in each.
+    /// The LIB and the blocks under it are served by id alone.
+    fn off_branch_node() -> MockNode {
+        let real = node();
+        let stray = |id: u8| {
+            let op = DepositOp {
+                channel_id: channel_id(),
+                inputs: BoundedInputs::from(NoteId::from(Fr::from(u64::from(id)))).into(),
+                metadata: Metadata::new_unchecked(vec![id]),
+            };
+            let tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(op.clone())]);
+            let note = DepositNote {
+                note_id: NoteId::from(Fr::from(2000 + u64::from(id))),
+                value: 50,
+                pk: ZkKey::from(BigUint::from(7u8)).to_public_key(),
+            };
+            (tx.clone(), deposit_event(&tx, &op, 50, vec![note]))
+        };
+        let ((tx_11, events_11), (tx_12, events_12)) = (stray(11), stray(12));
+        let mut events = real.events.clone();
+        events.insert(header_id(11), events_11);
+        events.insert(header_id(12), events_12);
+        MockNode {
+            immutable: vec![
+                api_block(11, 0, 9, vec![tx_11]),
+                api_block(12, 11, 19, vec![tx_12]),
+            ],
+            events,
+            ..real
+        }
+    }
+
+    /// Nothing of a batch may go out before it is shown to lie under the LIB,
+    /// however well its blocks link among themselves.
+    #[tokio::test]
+    async fn nothing_off_the_chain_of_the_lib_goes_out() {
+        // With the real blocks served by id, and with one of them lost.
+        for lost in [None, Some(1), Some(2)] {
+            for batch_slots in [4, 9, 14, 100] {
+                for from in [None, Some(checkpoint(0, 0))] {
+                    let node = off_branch_node();
+                    let mut allowed: Vec<HeaderId> = (0..=3).map(header_id).collect();
+                    if let Some(lost) = lost {
+                        node.lost.lock().unwrap().insert(header_id(lost));
+                    }
+                    let case = format!(
+                        "lost {lost:?}, batches of {batch_slots}, cold {}",
+                        from.is_none()
+                    );
+                    let mut sequencer = start(&node, batch_slots, from);
+                    let mut deposits = Vec::new();
+                    let events = async {
+                        loop {
+                            if let Event::BlocksProcessed {
+                                checkpoint,
+                                finalized,
+                                ..
+                            } = sequencer.next_event().await
+                            {
+                                assert!(allowed.contains(&checkpoint.lib), "{case}");
+                                allowed.retain(|id| *id >= checkpoint.lib);
+                                deposits.extend(finalized.into_iter().flat_map(|tx| tx.ops));
+                            }
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_millis(100), events).await;
+                    let ids: Vec<_> = deposits
+                        .iter()
+                        .filter_map(|op| match op {
+                            FinalizedOp::Deposit(deposit) => {
+                                Some(<[u8] as AsRef<[u8]>>::as_ref(&deposit.metadata).to_vec())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // The one under the LIB at most, and never the two others.
+                    assert!(
+                        ids.is_empty() || ids == [vec![LIB_DEPOSIT]],
+                        "{case}: {ids:?}"
+                    );
+                    // A warm walk finds the block it needs lost before anything goes
+                    // out; a cold one can take it for genesis.
+                    if lost.is_some() && !case.ends_with("cold true") {
+                        assert_eq!(ids, Vec::<Vec<u8>>::new(), "{case}");
+                        assert_eq!(durable(&sequencer), (header_id(0), 0), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The node is swapped for one on another chain between the walk to the LIB
+    /// and the batches.
+    #[tokio::test]
+    async fn a_node_swapped_after_the_walk_gets_nothing_out() {
+        for batch_slots in [9, 14, 100] {
+            let mut sequencer = start(&node(), batch_slots, Some(checkpoint(0, 0)));
+            while sequencer.backfill_from.is_none() {
+                sequencer.ensure_connected().await;
+            }
+            while sequencer.backfill_anchor.is_some() {
+                sequencer.process_incremental_backfill().await;
+            }
+            assert_ne!(sequencer.backfill_batch_ends, []);
+            assert_eq!(durable(&sequencer), (header_id(0), 0));
+            let other = off_branch_node();
+            sequencer.node.immutable = other.immutable;
+            sequencer.node.events = other.events;
+            sequencer.node.blocks.clear();
+
+            let seen = run(&mut sequencer).await;
+            assert_eq!(seen.deposits, 0, "{batch_slots}: {seen:?}");
+            assert!(
+                !seen.ready && seen.durable.is_none(),
+                "{batch_slots}: {seen:?}"
+            );
+            assert_eq!(durable(&sequencer), (header_id(0), 0));
+        }
+    }
+
+    /// A checkpoint whose channel notes are all spent holds nothing of the
+    /// channel, like one of a cold start. The LIB block it was at is gone from
+    /// the node, so it can't be told which it is.
+    #[tokio::test]
+    async fn a_checkpoint_that_can_not_be_told_from_a_cold_start_is_held() {
+        let emptied = build_checkpoint(
+            &TxState::new(header_id(2), MsgId::root()),
+            MsgId::root(),
+            Slot::from(20),
+        );
+        let mut node = node();
+        // Reading from genesis again would report this deposit once more.
+        let deposit = node.blocks[2].transactions.clone();
+        node.blocks[0].transactions = deposit;
+        node.immutable = node.blocks[..1].to_vec();
+        let events = node.events[&header_id(3)].clone();
+        node.events.insert(header_id(1), events);
+        node.lost.lock().unwrap().insert(header_id(2));
+
+        let mut sequencer = start(&node, 100, Some(emptied.clone()));
+        let seen = run(&mut sequencer).await;
+        assert_eq!(seen.deposits, 0, "{seen:?}");
+        assert!(!seen.ready && seen.durable.is_none(), "{seen:?}");
+        assert_eq!(durable(&sequencer), (header_id(2), 20));
+
+        // With the block back it is clear, and only what follows is read.
+        node.lost.lock().unwrap().clear();
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+    }
+
+    /// A cold start leaves no checkpoint until it has processed a block, so none
+    /// can be taken for more than was read.
+    #[tokio::test]
+    async fn a_cold_start_has_no_checkpoint_before_its_first_block() {
+        let mut sequencer = start(&node(), 4, None);
+        let first = loop {
+            if let Event::BlocksProcessed { checkpoint, .. } = sequencer.next_event().await {
+                break checkpoint;
+            }
+            assert!(sequencer.checkpoint().is_none());
+        };
+        assert_eq!((first.lib, first.lib_slot), (header_id(1), Slot::from(14)));
     }
 }
