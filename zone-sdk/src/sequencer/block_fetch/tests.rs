@@ -2913,11 +2913,12 @@ async fn a_block_left_out_of_a_batch_comes_with_the_next() {
     };
     // From a checkpoint, then from a cold start, where the state is at the LIB
     // the node has.
-    for (start, from) in [(1, 4), (4, 0)] {
+    for (start, from, mut unread) in [(1, 4, false), (4, 0, true)] {
         let mut state = TxState::new(header_id(start), MsgId::root());
         let mut found = Vec::new();
         for (from, to) in [(from, 10), (11, 20)] {
-            let batch = fetch_and_process_blocks(&mut state, from, to, ch, &node).await;
+            let batch =
+                fetch_and_process_blocks(&mut state, &mut unread, from, to, None, ch, &node).await;
             found.push(finalized_ids(&batch.expect("the batch processes").items).0);
         }
         assert_eq!(found, [vec![], vec![deposit]], "from slot {from}");
@@ -2937,8 +2938,10 @@ async fn a_cold_start_passes_empty_batches() {
         ..MockNode::default()
     };
     let mut state = TxState::new(header_id(2), MsgId::root());
+    let mut unread = true;
     for (from, to, expected) in [(0, 10, vec![]), (11, 20, vec![]), (21, 30, vec![deposit])] {
-        let batch = fetch_and_process_blocks(&mut state, from, to, ch, &node).await;
+        let batch =
+            fetch_and_process_blocks(&mut state, &mut unread, from, to, None, ch, &node).await;
         assert_eq!(finalized_ids(&batch.expect("processes").items).0, expected);
     }
 }
@@ -2959,7 +2962,7 @@ async fn finalized_blocks_of_another_chain_are_refused() {
         ..MockNode::default()
     };
     let mut state = TxState::new(header_id(2), MsgId::root());
-    let batch = fetch_and_process_blocks(&mut state, 6, 10, ch, &node).await;
+    let batch = fetch_and_process_blocks(&mut state, &mut false, 6, 10, None, ch, &node).await;
     assert!(matches!(batch, Err(Error::Network(_))));
     assert_eq!(state.lib(), header_id(2));
 }

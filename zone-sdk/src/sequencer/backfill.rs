@@ -15,11 +15,11 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     TARGET,
-    block_fetch::{fetch_and_process_blocks, landed_msg_ids},
+    block_fetch::{ReportedLib, fetch_and_process_blocks, fetch_finalized_block, landed_msg_ids},
     slot_clock::SlotClock,
     state::{TxLimits, TxState},
     types::{ChannelUpdate, Error, Event, FinalizedOp},
-    zone_sequencer::ZoneSequencer,
+    zone_sequencer::{StateLib, ZoneSequencer},
 };
 use crate::adapter;
 
@@ -46,18 +46,24 @@ where
         let from_u64: u64 = from.into();
         let to_u64: u64 = to.into();
 
-        if from_u64 > to_u64 {
-            // Backfill exhausted — range advanced past `to` in a previous batch.
+        if from_u64 > to_u64 && self.backfill_lib.is_none() {
+            // Backfill exhausted — a previous batch reached the LIB.
             self.backfill_from = None;
             self.backfill_to = None;
             return None;
         }
 
         let batch_end = (from_u64 + self.config.backfill_batch_slots).min(to_u64);
+        // The last batch has to end with the LIB, the ones before it end with
+        // blocks nothing names. What is missing there comes with the next.
+        let lib = self.backfill_lib.filter(|_| batch_end == to_u64);
+        let mut is_unread = self.state_lib == StateLib::Unread;
         let batch = match fetch_and_process_blocks(
             self.state.as_mut().unwrap(),
+            &mut is_unread,
             from_u64,
             batch_end,
+            lib,
             self.channel_id,
             &self.node,
         )
@@ -78,7 +84,13 @@ where
             }
         };
 
+        if !is_unread {
+            self.state_lib = StateLib::Processed;
+        }
         self.backfill_from = Some(Slot::from(batch_end + 1));
+        if lib.is_some() {
+            self.backfill_lib = None;
+        }
 
         // Advance the channel-tip marker using the last inscription in the
         // batch. Deposits / withdraws don't have a `this_msg` lineage.
@@ -327,7 +339,9 @@ where
 
     /// Check whether an incremental backfill range is needed (checkpoint lib
     /// behind current network lib). Returns `false` if a backfill was set up
-    /// (caller defers readiness until backfill completes).
+    /// (caller defers readiness until backfill completes), or if the node's
+    /// LIB can't be read or is behind the one processed: it has yet to show
+    /// that it is on the same chain.
     ///
     /// `backfill_from_genesis` selects the inclusive start: on cold start
     /// the range begins at slot 0 so genesis-inscribed channels are picked
@@ -337,31 +351,87 @@ where
         if self.state.is_none() || self.backfill_from.is_some() {
             return true;
         }
-        match self.node.consensus_info().await {
-            Ok(ChainServiceInfo {
-                cryptarchia_info, ..
-            }) => {
-                let network_lib_slot = cryptarchia_info.lib_slot;
-                let from: u64 = self.lib_slot.into();
-                let to: u64 = network_lib_slot.into();
-                let (start, run) = if self.backfill_from_genesis {
-                    self.backfill_from_genesis = false;
-                    (from, true)
-                } else {
-                    (from + 1, from < to)
-                };
-                if run {
-                    debug!(target: TARGET, "Starting incremental backfill from slot {start} to {to}");
-                    self.backfill_from = Some(Slot::from(start));
-                    self.backfill_to = Some(network_lib_slot);
-                    return false;
-                }
+        match self.find_backfill_range().await {
+            Ok(None) => true,
+            Ok(Some((start, lib))) => {
+                debug!(target: TARGET, "Starting incremental backfill from slot {start} to {lib:?}");
+                self.backfill_from_genesis = false;
+                self.backfill_from = Some(Slot::from(start));
+                self.backfill_to = Some(lib.slot);
+                self.backfill_lib = Some(lib);
+                false
             }
             Err(e) => {
-                warn!(target: TARGET, "Failed to fetch consensus info for backfill check: {e}");
+                warn!(target: TARGET, "Cannot tell what to backfill: {e}");
+                // Checked again with a new stream.
+                self.blocks_stream = None;
+                self.wait_reconnect_delay().await;
+                false
             }
         }
-        true
+    }
+
+    /// The slot to backfill from and the LIB to reach, `None` when the LIB is
+    /// the last block processed.
+    async fn find_backfill_range(&mut self) -> Result<Option<(u64, ReportedLib)>, Error> {
+        let info = self
+            .node
+            .consensus_info()
+            .await
+            .map_err(|e| Error::Network(format!("failed to fetch consensus info: {e}")))?
+            .cryptarchia_info;
+        let lib = ReportedLib {
+            id: info.lib,
+            slot: info.lib_slot,
+        };
+        self.find_unread_lib().await?;
+        let from = u64::from(self.lib_slot);
+        if self.backfill_from_genesis {
+            return Ok(Some((from, lib)));
+        }
+        let processed = self.state.as_ref().map(TxState::lib);
+        if lib.slot < self.lib_slot {
+            return Err(Error::Network(format!(
+                "the node's LIB is at slot {}, behind {from} already processed",
+                u64::from(lib.slot)
+            )));
+        }
+        if lib.slot == self.lib_slot
+            && processed == Some(lib.id)
+            && self.state_lib == StateLib::Processed
+        {
+            return Ok(None);
+        }
+        Ok(Some((from + 1, lib)))
+    }
+
+    /// Finds out whether a checkpoint restored is from a cold start that had
+    /// processed no block yet: its LIB is then one the node had, still to be
+    /// read. One that holds anything read from the chain is not.
+    async fn find_unread_lib(&mut self) -> Result<(), Error> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        if self.state_lib != StateLib::Unknown {
+            return Ok(());
+        }
+        let is_processed = if self.lib_slot == Slot::genesis() {
+            true
+        } else if let Some(block) = fetch_finalized_block(state.lib(), &self.node).await? {
+            block.header.slot <= self.lib_slot
+        } else {
+            // It can't be told, and reading a history again that had nothing
+            // of the channel is harmless.
+            self.lib_slot = Slot::genesis();
+            self.backfill_from_genesis = true;
+            false
+        };
+        self.state_lib = if is_processed {
+            StateLib::Processed
+        } else {
+            StateLib::Unread
+        };
+        Ok(())
     }
 }
 

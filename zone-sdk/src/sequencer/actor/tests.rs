@@ -430,7 +430,7 @@ async fn drive_stale_publish(
             lib_slot: Slot::from(lib_slot),
         };
     let b1 = api_block(1, 0, 1, Vec::new());
-    let b2 = api_block(2, 1, 2, Vec::new());
+    let b2 = api_block(2, 1, 8, Vec::new());
     let b3 = api_block(3, 2, 9, Vec::new());
     // The second connection is gated behind `up` so the publish is in
     // before the LIB advances age it.
@@ -2201,6 +2201,7 @@ async fn resume_backfill_refines_finalized_config_from_a_replayed_config() {
     let node = MockNode {
         lib: header_id(1),
         tip: header_id(1),
+        lib_slot: Slot::from(1),
         immutable: vec![config_block],
         scripts: scripts(vec![StreamScript {
             events: vec![event],
@@ -3189,7 +3190,10 @@ mod prepared_bundles {
             lib_slot: genesis_block.header.slot,
             tip: genesis_block.header.id,
             scripts: scripts(vec![StreamScript {
-                events: vec![live_event(&live_block)],
+                events: vec![ProcessedBlockEvent {
+                    lib: genesis_block.header.id,
+                    ..live_event(&live_block)
+                }],
                 then: StreamEnd::Hang,
             }]),
             immutable: vec![genesis_block.clone()],
@@ -3289,5 +3293,305 @@ mod prepared_bundles {
         assert!(matches!(ops[2], Op::ChannelWithdraw(op) if op.channel_id == channel_id()));
         assert_eq!(ops.len(), 3);
         assert_signs_only_the_hash_of_its_ops(&prepared);
+    }
+}
+
+/// Backfill has to end with the very LIB the node reports.
+mod backfill_reaches_the_lib {
+    use std::time::Duration;
+
+    use lb_core::{events::DepositNote, mantle::NoteId};
+    use lb_groth16::Fr;
+
+    use super::*;
+    use crate::test_support::deposit_event;
+
+    const LIB_DEPOSIT: u8 = 3;
+
+    fn channel_id() -> ChannelId {
+        ChannelId::from([7; 32])
+    }
+
+    /// G <- B1 (slot 10) <- B2 (slot 20) <- B3 (slot 30), the LIB, with a
+    /// deposit <- B4 (slot 31), live. No range serves B3.
+    fn node() -> MockNode {
+        let op = DepositOp {
+            channel_id: channel_id(),
+            inputs: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
+            metadata: Metadata::new_unchecked(vec![LIB_DEPOSIT]),
+        };
+        let tx = unverified_tx_with_ops(vec![Op::ChannelDeposit(op.clone())]);
+        let note = DepositNote {
+            note_id: NoteId::from(Fr::from(1001u64)),
+            value: 50,
+            pk: ZkKey::from(BigUint::from(7u8)).to_public_key(),
+        };
+        let events = deposit_event(&tx, &op, 50, vec![note]);
+        let chain = vec![
+            api_block(1, 0, 10, Vec::new()),
+            api_block(2, 1, 20, Vec::new()),
+            api_block(3, 2, 30, vec![tx]),
+        ];
+        MockNode {
+            lib: header_id(3),
+            lib_slot: Slot::from(30),
+            tip: header_id(3),
+            immutable: chain[..2].to_vec(),
+            blocks: chain,
+            events: HashMap::from([(header_id(3), events)]),
+            scripts: live(3, 30),
+            ..MockNode::default()
+        }
+    }
+
+    /// Every connection delivers B4 with this LIB.
+    fn live(lib: u8, lib_slot: u64) -> Arc<Mutex<VecDeque<StreamScript>>> {
+        scripts(vec![StreamScript {
+            events: vec![ProcessedBlockEvent {
+                lib: header_id(lib),
+                lib_slot: Slot::from(lib_slot),
+                ..live_event(&api_block(4, 3, 31, Vec::new()))
+            }],
+            then: StreamEnd::Hang,
+        }])
+    }
+
+    fn checkpoint(lib: u8, lib_slot: u64) -> SequencerCheckpoint {
+        // It has read something of the channel.
+        let read = MsgId::from([9; 32]);
+        build_checkpoint(&TxState::new(header_id(lib), read), read, lib_slot.into())
+    }
+
+    fn start(
+        node: &MockNode,
+        batch_slots: u64,
+        checkpoint: Option<SequencerCheckpoint>,
+    ) -> ZoneSequencer<MockNode> {
+        let config = SequencerConfig {
+            reconnect_delay: Duration::from_millis(5),
+            backfill_batch_slots: batch_slots,
+            ..SequencerConfig::new(funding_config())
+        };
+        let key = Ed25519Key::from_bytes(&[0; 32]);
+        ZoneSequencer::init_with_config(channel_id(), key, node.clone(), config, checkpoint)
+    }
+
+    #[derive(Default, Debug)]
+    struct Seen {
+        deposits: usize,
+        ready: bool,
+        /// The last checkpoint's LIB and its slot.
+        durable: Option<(HeaderId, u64)>,
+    }
+
+    /// The events until `Ready`, or for a while without one.
+    async fn run(sequencer: &mut ZoneSequencer<MockNode>) -> Seen {
+        let mut seen = Seen::default();
+        let events = async {
+            loop {
+                match sequencer.next_event().await {
+                    Event::Ready => {
+                        seen.ready = true;
+                        break;
+                    }
+                    Event::BlocksProcessed {
+                        checkpoint,
+                        finalized,
+                        ..
+                    } => {
+                        seen.durable = Some((checkpoint.lib, checkpoint.lib_slot.into()));
+                        seen.deposits += finalized
+                            .iter()
+                            .flat_map(|tx| &tx.ops)
+                            .filter(|op| matches!(op, FinalizedOp::Deposit(_)))
+                            .count();
+                    }
+                    Event::TurnNotification { .. } => {}
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(300), events).await;
+        seen
+    }
+
+    fn durable(sequencer: &ZoneSequencer<MockNode>) -> (HeaderId, u64) {
+        let checkpoint = sequencer.checkpoint().expect("a checkpoint");
+        (checkpoint.lib, checkpoint.lib_slot.into())
+    }
+
+    /// From a cold start and from each block, in one batch, in batches whose
+    /// last has the LIB alone, and in ones with nothing in them.
+    #[tokio::test]
+    async fn a_lib_left_out_of_the_index_is_read_by_id() {
+        for from in [None, Some((1, 10)), Some((2, 20)), Some((2, 29))] {
+            for batch_slots in [100, 14, 4] {
+                let checkpoint = from.map(|(lib, slot)| checkpoint(lib, slot));
+                let mut sequencer = start(&node(), batch_slots, checkpoint);
+                let seen = run(&mut sequencer).await;
+                assert!(seen.ready, "{from:?}, {batch_slots}: {seen:?}");
+                assert_eq!(seen.deposits, 1, "{from:?}, {batch_slots}");
+                assert_eq!(seen.durable, Some((header_id(3), 30)));
+            }
+        }
+    }
+
+    /// Nothing after the LIB would show that it was missed.
+    #[tokio::test]
+    async fn a_lib_with_no_block_after_it_is_read_once() {
+        let node = MockNode {
+            scripts: scripts(vec![StreamScript {
+                events: Vec::new(),
+                then: StreamEnd::Hang,
+            }]),
+            ..node()
+        };
+        let mut sequencer = start(&node, 4, Some(checkpoint(2, 20)));
+        let seen = run(&mut sequencer).await;
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+        assert!(!seen.ready, "no live block yet");
+
+        let restored = sequencer.checkpoint();
+        let mut restarted = start(&node, 4, restored);
+        let seen = run(&mut restarted).await;
+        assert_eq!(seen.deposits, 0, "it is not read again");
+        assert_eq!(durable(&restarted), (header_id(3), 30));
+    }
+
+    #[tokio::test]
+    async fn a_lost_lib_holds_the_checkpoint_and_ready_until_it_is_back() {
+        for (from, batch_slots) in [(None, 100), (Some((2, 20)), 100), (Some((2, 29)), 4)] {
+            let node = node();
+            node.lost.lock().unwrap().insert(header_id(3));
+            let checkpoint = from.map(|(lib, slot)| checkpoint(lib, slot));
+            let mut sequencer = start(&node, batch_slots, checkpoint);
+            let before = sequencer.checkpoint().map(|cp| cp.lib_slot);
+            let seen = run(&mut sequencer).await;
+            assert!(!seen.ready, "{from:?}: {seen:?}");
+            assert_eq!(seen.durable, None);
+            assert_eq!(sequencer.checkpoint().map(|cp| cp.lib_slot), before);
+
+            // A restart in between changes nothing.
+            let mut sequencer = start(&node, batch_slots, sequencer.checkpoint());
+            assert!(!run(&mut sequencer).await.ready);
+
+            node.lost.lock().unwrap().clear();
+            let seen = run(&mut sequencer).await;
+            assert!(seen.ready);
+            assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+        }
+    }
+
+    /// Dropping the call while it reads the last batch leaves nothing done.
+    #[tokio::test]
+    async fn an_interrupted_last_batch_is_read_again() {
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let node = MockNode {
+            immutable_blocks_gate: Some(gate_rx),
+            ..node()
+        };
+        let mut sequencer = start(&node, 100, Some(checkpoint(2, 20)));
+        let seen = run(&mut sequencer).await;
+        assert!(!seen.ready);
+        assert_eq!(durable(&sequencer), (header_id(2), 20));
+
+        gate_tx.send(true).unwrap();
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+    }
+
+    /// Written by a version that took the last batch as read without the LIB:
+    /// the slot is the LIB's, the block one under it.
+    #[tokio::test]
+    async fn a_checkpoint_at_the_lib_slot_of_an_earlier_block_is_completed() {
+        let mut sequencer = start(&node(), 100, Some(checkpoint(2, 30)));
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+    }
+
+    /// Written during a cold start that had read no block: the LIB is the
+    /// node's of then, with everything under it unread.
+    #[tokio::test]
+    async fn a_checkpoint_of_a_cold_start_with_no_block_read_loses_none() {
+        let unread = build_checkpoint(
+            &TxState::new(header_id(3), MsgId::root()),
+            MsgId::root(),
+            Slot::from(5),
+        );
+        let mut sequencer = start(&node(), 100, Some(unread));
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+    }
+
+    #[tokio::test]
+    async fn a_lib_of_another_chain_or_behind_is_not_taken() {
+        // B5 is a sibling of B3 in the same slot, B6 one of B2.
+        for (at, slot) in [((5, 30), 30), ((6, 20), 20), ((9, 50), 50)] {
+            let mut node = node();
+            node.blocks.push(api_block(5, 2, 30, Vec::new()));
+            node.blocks.push(api_block(6, 1, 20, Vec::new()));
+            let mut sequencer = start(&node, 100, Some(checkpoint(at.0, at.1)));
+            let seen = run(&mut sequencer).await;
+            assert!(!seen.ready, "{at:?}: {seen:?}");
+            assert_eq!(durable(&sequencer), (header_id(at.0), slot));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lib_the_node_contradicts_itself_about_is_not_taken() {
+        let sibling = api_block(5, 2, 30, Vec::new());
+        // Another block than asked for, the LIB at another slot than reported,
+        // and a LIB whose parent is not under it.
+        let other_id = MockNode {
+            forged: HashMap::from([(header_id(3), sibling)]),
+            ..node()
+        };
+        let other_slot = MockNode {
+            lib_slot: Slot::from(29),
+            scripts: live(3, 29),
+            ..node()
+        };
+        let mut above_parent = node();
+        above_parent.blocks[2].header.slot = Slot::from(20);
+        above_parent.lib_slot = Slot::from(20);
+        above_parent.scripts = live(3, 20);
+        for (name, node) in [
+            ("id", other_id),
+            ("slot", other_slot),
+            ("parent", above_parent),
+        ] {
+            let mut sequencer = start(&node, 100, Some(checkpoint(1, 10)));
+            let seen = run(&mut sequencer).await;
+            assert!(!seen.ready, "{name}: {seen:?}");
+            assert_eq!(durable(&sequencer), (header_id(1), 10), "{name}");
+        }
+    }
+
+    /// With no answer about the LIB there is nothing to be ready with.
+    #[tokio::test]
+    async fn an_unknown_lib_is_asked_for_again() {
+        let node = node();
+        // The first call is for the slot clock, the next for the backfill.
+        *node.consensus_failures.lock().unwrap() = [false, true, true].into();
+        let mut sequencer = start(&node, 100, Some(checkpoint(2, 20)));
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
+    }
+
+    /// A live event can name a LIB from before the backfill.
+    #[tokio::test]
+    async fn an_event_with_an_older_lib_moves_nothing_back() {
+        let node = MockNode {
+            scripts: live(2, 20),
+            ..node()
+        };
+        let mut sequencer = start(&node, 100, Some(checkpoint(1, 10)));
+        let seen = run(&mut sequencer).await;
+        assert!(seen.ready);
+        run(&mut sequencer).await;
+        assert_eq!(durable(&sequencer), (header_id(3), 30));
     }
 }

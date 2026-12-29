@@ -1,7 +1,7 @@
 //! Configurable [`adapter::Node`] mock and shared builders for unit tests.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZero,
     sync::{
         Arc, Mutex,
@@ -95,6 +95,12 @@ pub struct MockNode {
     pub scripts: Arc<Mutex<VecDeque<StreamScript>>>,
     /// Served by `block()`, keyed by header id; unknown ids yield `None`.
     pub blocks: Vec<ApiBlock>,
+    /// Blocks `block()` answers `None` for all the same.
+    pub lost: Arc<Mutex<HashSet<HeaderId>>>,
+    /// Answers of `block()` that are not the block with that id.
+    pub forged: HashMap<HeaderId, ApiBlock>,
+    /// Whether each of the next `consensus_info()` calls fails.
+    pub consensus_failures: Arc<Mutex<VecDeque<bool>>>,
     /// How many `block()` calls fail before `blocks` is served normally.
     pub block_fetch_failures: Arc<AtomicUsize>,
     /// Served by `immutable_blocks()`, filtered by the queried slot range.
@@ -153,6 +159,9 @@ impl Default for MockNode {
                 then: StreamEnd::Hang,
             }]),
             blocks: Vec::new(),
+            lost: Arc::default(),
+            forged: HashMap::new(),
+            consensus_failures: Arc::default(),
             block_fetch_failures: Arc::new(AtomicUsize::new(0)),
             immutable: Vec::new(),
             immutable_blocks_gate: None,
@@ -200,6 +209,16 @@ impl MockNode {
 #[async_trait]
 impl adapter::Node for MockNode {
     async fn consensus_info(&self) -> Result<ChainServiceInfo, lb_common_http_client::Error> {
+        let failure = self
+            .consensus_failures
+            .lock()
+            .expect("mock failures lock")
+            .pop_front();
+        if failure == Some(true) {
+            return Err(lb_common_http_client::Error::Client(
+                "consensus info failed".to_owned(),
+            ));
+        }
         Ok(ChainServiceInfo {
             cryptarchia_info: CryptarchiaInfo {
                 lib: self.lib,
@@ -317,6 +336,12 @@ impl adapter::Node for MockNode {
             return Err(lb_common_http_client::Error::Client(
                 "block fetch failed".to_owned(),
             ));
+        }
+        if let Some(forged) = self.forged.get(&id) {
+            return Ok(Some(forged.clone()));
+        }
+        if self.lost.lock().expect("mock lost lock").contains(&id) {
+            return Ok(None);
         }
         Ok(self.blocks.iter().find(|b| b.header.id == id).cloned())
     }

@@ -177,16 +177,25 @@ where
     Node: adapter::Node + Sync,
 {
     let state_lib = state.map_or(event.lib, TxState::lib);
-    let lib_advanced = event.lib != state_lib;
+    // An event from before the last backfill can name an older LIB. What was
+    // read stays, and the block still has to link to it.
+    let lib_advanced = event.lib != state_lib && event.lib_slot >= lib_slot;
+    let lib = if lib_advanced { event.lib } else { state_lib };
     let finalized = if lib_advanced {
-        let from: u64 = lib_slot.into();
-        let to: u64 = event.lib_slot.into();
-        if from < to {
-            prepare_finalized_blocks(from + 1, to, state_lib, Some(event.lib), channel_id, node)
-                .await?
-        } else {
-            Vec::new()
-        }
+        let from = u64::from(lib_slot) + 1;
+        let reported = ReportedLib {
+            id: event.lib,
+            slot: event.lib_slot,
+        };
+        prepare_finalized_blocks(
+            from,
+            event.lib_slot.into(),
+            Some(state_lib),
+            Some(reported),
+            channel_id,
+            node,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -257,7 +266,7 @@ where
     Ok(PreparedBlockEvent {
         block: &event.block,
         tip: event.tip,
-        lib: event.lib,
+        lib,
         lib_slot: event.lib_slot,
         lib_advanced,
         finalized,
@@ -560,29 +569,50 @@ struct PreparedFinalizedBlock {
     note_ops: Vec<NoteOp>,
 }
 
-/// `known` is the last finalized block processed, and `lib` the one to read
-/// through, if its id is known.
+/// The LIB as the node reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReportedLib {
+    pub(super) id: HeaderId,
+    pub(super) slot: Slot,
+}
+
+/// `known` is the last finalized block processed, `None` when there is none.
+/// The blocks end with `lib` when given, or the call fails. The range may be
+/// empty then, with `lib` in slots read before.
 async fn prepare_finalized_blocks<Node>(
     from_slot: u64,
     to_slot: u64,
-    known: HeaderId,
-    lib: Option<HeaderId>,
+    known: Option<HeaderId>,
+    lib: Option<ReportedLib>,
     channel_id: ChannelId,
     node: &Node,
 ) -> Result<Vec<PreparedFinalizedBlock>, Error>
 where
     Node: adapter::Node + Sync,
 {
-    let blocks = node
-        .immutable_blocks(Slot::from(from_slot), Slot::from(to_slot))
-        .await
-        .map_err(|e| {
-            error!(target: TARGET, ?from_slot, ?to_slot, ?e, "Failed to fetch immutable blocks");
-            Error::Network(format!(
-                "failed to fetch blocks (slots {from_slot}..{to_slot}): {e}"
-            ))
-        })?;
-    let blocks = link_finalized_blocks(blocks, from_slot, known, lib, node).await?;
+    let blocks = if from_slot > to_slot {
+        Vec::new()
+    } else {
+        node.immutable_blocks(Slot::from(from_slot), Slot::from(to_slot))
+            .await
+            .map_err(|e| {
+                error!(target: TARGET, ?from_slot, ?to_slot, ?e, "Failed to fetch immutable blocks");
+                Error::Network(format!(
+                    "failed to fetch blocks (slots {from_slot}..{to_slot}): {e}"
+                ))
+            })?
+    };
+    if let Some(block) = blocks
+        .iter()
+        .find(|block| !(from_slot..=to_slot).contains(&u64::from(block.header.slot)))
+    {
+        return Err(inconsistent(format!(
+            "block {} at slot {} was served for slots {from_slot}..{to_slot}",
+            block.header.id,
+            u64::from(block.header.slot)
+        )));
+    }
+    let blocks = link_finalized_blocks(blocks, known, lib, node).await?;
 
     let mut prepared = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -626,8 +656,7 @@ where
     Ok(prepared)
 }
 
-/// `served`, the blocks of a slot range from `from_slot` on, with those the
-/// node left out of it.
+/// `served`, the blocks of a slot range, with those the node left out of it.
 ///
 /// The node can leave a block out of a range without an error, while it is
 /// missing from its index. Every deposit and inscription in it would be lost
@@ -636,9 +665,8 @@ where
 /// A block missing there is read by id, also one of an earlier range.
 async fn link_finalized_blocks<Node>(
     served: Vec<ApiBlock>,
-    from_slot: u64,
-    known: HeaderId,
-    lib: Option<HeaderId>,
+    known: Option<HeaderId>,
+    lib: Option<ReportedLib>,
     node: &Node,
 ) -> Result<Vec<ApiBlock>, Error>
 where
@@ -648,76 +676,139 @@ where
     for block in served {
         let parent = block.header.parent_block;
         let above = u64::from(block.header.slot);
-        let missing = blocks_between(linked.last(), known, parent, above, from_slot, node).await?;
+        let missing = blocks_between(linked.last(), known, parent, above, node).await?;
         linked.extend(missing);
         linked.push(block);
     }
-    if let Some(lib) = lib {
-        let missing = blocks_between(linked.last(), known, lib, u64::MAX, from_slot, node).await?;
-        linked.extend(missing);
+    let Some(lib) = lib else {
+        return Ok(linked);
+    };
+    // The node keeps a body of every block but genesis.
+    if linked.is_empty() && known.is_none() && lib.slot == Slot::genesis() {
+        return Ok(linked);
+    }
+    let slot = if let Some(block) = linked.last()
+        && block.header.id == lib.id
+    {
+        block.header.slot
+    } else {
+        let Some(block) = fetch_finalized_block(lib.id, node).await? else {
+            return Err(missing_finalized_block(lib.id));
+        };
+        let slot = block.header.slot;
+        if !linked.is_empty() || known != Some(lib.id) {
+            let parent = block.header.parent_block;
+            let missing = blocks_between(linked.last(), known, parent, slot.into(), node).await?;
+            linked.extend(missing);
+            linked.push(block);
+        }
+        slot
+    };
+    if slot != lib.slot {
+        return Err(inconsistent(format!(
+            "LIB {} is at slot {}, not {}",
+            lib.id,
+            u64::from(slot),
+            u64::from(lib.slot)
+        )));
     }
     Ok(linked)
 }
 
 /// The blocks after `last`, or after `known` when there is none, through
-/// `through`, all under slot `above`, oldest first.
+/// `through`, all under slot `above`, oldest first. With neither, they go
+/// down to the first block the node has no body of.
 async fn blocks_between<Node>(
     last: Option<&ApiBlock>,
-    known: HeaderId,
+    known: Option<HeaderId>,
     through: HeaderId,
     mut above: u64,
-    from_slot: u64,
     node: &Node,
 ) -> Result<Vec<ApiBlock>, Error>
 where
     Node: adapter::Node + Sync,
 {
-    let end = last.map_or(known, |block| block.header.id);
+    let end = last.map(|block| block.header.id).or(known);
     let mut blocks = Vec::new();
-    if through == end {
+    if last.is_some_and(|block| u64::from(block.header.slot) >= above) {
+        return Err(inconsistent(format!(
+            "finalized block {end:?} is not under its child at slot {above}"
+        )));
+    }
+    if end == Some(through) {
         return Ok(blocks);
     }
-    let fetch = async |id: HeaderId| {
-        node.block(id)
-            .await
-            .map_err(|e| Error::Network(format!("failed to fetch finalized block {id}: {e}")))
-    };
-    let end_slot = match last {
-        Some(block) => Some(u64::from(block.header.slot)),
-        None => fetch(end).await?.map(|block| u64::from(block.header.slot)),
-    };
-    // Before the first block of a cold start is processed, `known` is the LIB
-    // the node had then, not a block under the range.
-    let is_start =
-        last.is_none() && (from_slot == 0 || end_slot.is_some_and(|slot| slot >= from_slot));
+    let end_slot = match (last, known) {
+        (Some(block), _) => Some(block.header.slot),
+        (None, Some(known)) => fetch_finalized_block(known, node)
+            .await?
+            .map(|block| block.header.slot),
+        (None, None) => None,
+    }
+    .map(u64::from);
 
     let mut next = through;
-    while next != end && above > 0 {
-        let Some(block) = fetch(next).await? else {
-            if is_start {
+    while Some(next) != end && above > 0 {
+        let Some(block) = fetch_finalized_block(next, node).await? else {
+            if end.is_none() {
                 // The node keeps no body of genesis, the usual case. Nothing
                 // tells it from a block both missing and not indexed.
                 debug!(target: TARGET, "No block {next} under the first one read, taken for genesis");
                 break;
             }
-            error!(target: TARGET, "Finalized block {next} is missing from the node");
-            return Err(Error::Network(format!(
-                "finalized block {next} is missing from the node"
-            )));
+            return Err(missing_finalized_block(next));
         };
         let slot = u64::from(block.header.slot);
-        if slot >= above || (!is_start && end_slot.is_some_and(|end_slot| slot <= end_slot)) {
-            error!(target: TARGET, "Finalized blocks don't link to {end}");
-            return Err(Error::Network(format!(
-                "finalized block {through} does not descend from {end}"
+        if slot >= above || end_slot.is_some_and(|end_slot| slot <= end_slot) {
+            return Err(inconsistent(format!(
+                "finalized block {through} does not descend from {end:?}"
             )));
         }
         above = slot;
         next = block.header.parent_block;
         blocks.push(block);
     }
+    if end.is_some() && Some(next) != end {
+        return Err(inconsistent(format!(
+            "finalized block {through} does not descend from {end:?}"
+        )));
+    }
     blocks.reverse();
     Ok(blocks)
+}
+
+/// The finalized block `id`, `None` when the node has no body of it.
+pub(super) async fn fetch_finalized_block<Node>(
+    id: HeaderId,
+    node: &Node,
+) -> Result<Option<ApiBlock>, Error>
+where
+    Node: adapter::Node + Sync,
+{
+    let block = node
+        .block(id)
+        .await
+        .map_err(|e| Error::Network(format!("failed to fetch finalized block {id}: {e}")))?;
+    if let Some(block) = &block
+        && block.header.id != id
+    {
+        return Err(inconsistent(format!(
+            "block {} was served for {id}",
+            block.header.id
+        )));
+    }
+    Ok(block)
+}
+
+fn missing_finalized_block(id: HeaderId) -> Error {
+    error!(target: TARGET, "Finalized block {id} is missing from the node");
+    Error::Network(format!("finalized block {id} is missing from the node"))
+}
+
+/// The node's answers contradict each other, so none is used.
+fn inconsistent(reason: String) -> Error {
+    error!(target: TARGET, "Inconsistent finalized blocks: {reason}");
+    Error::Network(reason)
 }
 
 fn apply_finalized_blocks(
@@ -768,19 +859,26 @@ pub(super) fn landed_msg_ids(items: &[FinalizedTx]) -> HashSet<MsgId> {
 /// Fetch a finalized slot range, then apply it without another suspension
 /// point. Dropping the caller's future during any node request leaves
 /// `state` untouched, so retry starts from the same boundary.
+///
+/// `lib_unread` tells that the state's LIB is where the node's was, not a
+/// block processed, and is cleared once one is. The range is read through
+/// `lib` when given.
 pub(super) async fn fetch_and_process_blocks<Node>(
     state: &mut TxState,
+    lib_unread: &mut bool,
     from_slot: u64,
     to_slot: u64,
+    lib: Option<ReportedLib>,
     channel_id: ChannelId,
     node: &Node,
 ) -> Result<FetchedBatch, Error>
 where
     Node: adapter::Node + Sync,
 {
-    let known = state.lib();
+    let known = (!*lib_unread).then(|| state.lib());
     let prepared =
-        prepare_finalized_blocks(from_slot, to_slot, known, None, channel_id, node).await?;
+        prepare_finalized_blocks(from_slot, to_slot, known, lib, channel_id, node).await?;
+    *lib_unread &= prepared.is_empty() && lib.is_none();
 
     Ok(apply_finalized_blocks(state, prepared))
 }
