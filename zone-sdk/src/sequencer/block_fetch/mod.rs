@@ -640,7 +640,8 @@ where
     Ok(prepared)
 }
 
-/// The finalized blocks the node serves for the slots, which may leave some out.
+/// The finalized blocks the node serves for the slots, which may leave some
+/// out.
 pub(super) async fn fetch_finalized_range<Node>(
     from_slot: u64,
     to_slot: u64,

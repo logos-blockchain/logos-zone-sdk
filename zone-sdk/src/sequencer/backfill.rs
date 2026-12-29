@@ -470,9 +470,9 @@ where
     /// read. No version writes such a checkpoint any more.
     ///
     /// One that holds anything of the channel is not. For one that holds
-    /// nothing only the slot of its LIB block tells. Without that block it is an
-    /// error: reading on could pass over blocks, and reading from genesis would
-    /// report a history twice whose notes are all spent.
+    /// nothing only the slot of its LIB block tells. Without that block it is
+    /// an error: reading on could pass over blocks, and reading from
+    /// genesis would report a history twice whose notes are all spent.
     async fn find_unread_lib(&mut self) -> Result<(), Error> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());

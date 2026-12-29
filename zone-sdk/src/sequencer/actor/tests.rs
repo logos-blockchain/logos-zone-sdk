@@ -3752,8 +3752,8 @@ mod backfill_reaches_the_lib {
         assert_eq!((seen.deposits, seen.durable), (1, Some((header_id(3), 30))));
     }
 
-    /// A cold start leaves no checkpoint until it has processed a block, so none
-    /// can be taken for more than was read.
+    /// A cold start leaves no checkpoint until it has processed a block, so
+    /// none can be taken for more than was read.
     #[tokio::test]
     async fn a_cold_start_has_no_checkpoint_before_its_first_block() {
         let mut sequencer = start(&node(), 4, None);
