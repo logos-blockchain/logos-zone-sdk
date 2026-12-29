@@ -46,6 +46,8 @@ use crate::test_support::{
     unverified_tx_with_ops,
 };
 
+mod finalized_stream;
+
 #[must_use]
 pub fn utxo_with_sk() -> (ZkKey, Utxo) {
     let mut op_id = [0u8; 32];
