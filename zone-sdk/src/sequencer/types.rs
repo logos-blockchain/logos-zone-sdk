@@ -576,13 +576,16 @@ pub enum Event {
     /// cold-start backfill completes, and again after every mid-life
     /// reconnect once a live block confirms the connection.
     ///
+    /// Comes after the `BlocksProcessed` of that block, so the checkpoint of
+    /// a publish made on it covers only blocks already reported.
+    ///
     /// With funding configured ([`SequencerConfig::funding`]), publishes
     /// fail fast with [`Error::Unavailable`] while disconnected (funding
     /// needs the node), so the re-emission is the signal to retry. Fee-less
     /// sequencers accept publishes locally throughout a disconnect;
     /// in-memory state stays valid either way, and any tx invalidated by
-    /// the catch-up surfaces via [`ChannelUpdate::orphaned`] on the next
-    /// `BlocksProcessed` once the stream resumes.
+    /// the catch-up surfaces via [`ChannelUpdate::orphaned`] on the
+    /// `BlocksProcessed` just before.
     Ready,
     /// Turn-to-write status update for this sequencer.
     ///

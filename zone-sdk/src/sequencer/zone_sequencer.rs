@@ -521,6 +521,11 @@ where
     /// returns immediately with the current checkpoint (or `None` if no block
     /// has been processed yet); subsequent calls wait for the next checkpoint
     /// advance.
+    ///
+    /// It moves as the matching [`Event::BlocksProcessed`] goes out, so the
+    /// drive loop may not have handled that event yet. To resume without
+    /// losing events, store the checkpoint the event carries, with what was
+    /// made of the event.
     #[must_use]
     pub fn subscribe_checkpoint(&self) -> watch::Receiver<Option<SequencerCheckpoint>> {
         let mut rx = self.checkpoint_tx.subscribe();

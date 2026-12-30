@@ -1034,10 +1034,6 @@ async fn cancelled_next_event_resumes_the_pulled_block() {
 
     assert!(matches!(
         sequencer.next_event().await,
-        Event::BlocksProcessed { .. }
-    ));
-    assert!(matches!(
-        sequencer.next_event().await,
         Event::TurnNotification { .. }
     ));
 
@@ -1117,10 +1113,6 @@ async fn cancelled_finalized_backfill_restarts_without_partial_state() {
         }
     }
 
-    assert!(matches!(
-        sequencer.next_event().await,
-        Event::BlocksProcessed { .. }
-    ));
     assert!(matches!(
         sequencer.next_event().await,
         Event::TurnNotification { .. }
@@ -1300,11 +1292,19 @@ async fn next_event_yields_turn_notifications() {
     let mut turn_rx = sequencer.subscribe_turn_to_write();
     turn_rx.mark_unchanged();
 
+    // The block that made us ready comes before `Ready`.
+    let mut last = sequencer.next_event().await;
     loop {
-        if matches!(sequencer.next_event().await, Event::Ready) {
+        let event = sequencer.next_event().await;
+        if matches!(event, Event::Ready) {
             break;
         }
+        last = event;
     }
+    assert!(
+        matches!(last, Event::BlocksProcessed { .. }),
+        "the block event should precede `Ready`, got {last:?}"
+    );
 
     // The watch already reflects the turn before either channel delivers
     // the event.
@@ -1312,15 +1312,10 @@ async fn next_event_yields_turn_notifications() {
     assert!(turn_rx.borrow_and_update().our_turn_to_write);
 
     // Single-key channel: the block that made us ready also made it our
-    // turn. `BlocksProcessed` comes first, then the turn.
-    let first = sequencer.next_event().await;
-    assert!(
-        matches!(first, Event::BlocksProcessed { .. }),
-        "block event should precede the turn change, got {first:?}"
-    );
-    let second = sequencer.next_event().await;
-    let Event::TurnNotification { notification } = second else {
-        panic!("expected TurnNotification after the block event, got {second:?}");
+    // turn, which is reported last.
+    let event = sequencer.next_event().await;
+    let Event::TurnNotification { notification } = event else {
+        panic!("expected TurnNotification after `Ready`, got {event:?}");
     };
     assert!(notification.our_turn_to_write);
 
@@ -1342,7 +1337,7 @@ async fn next_event_yields_turn_notifications() {
         .collect();
     assert_eq!(
         kinds,
-        ["not our turn", "block", "ready", "block", "our turn"],
+        ["not our turn", "block", "block", "ready", "our turn"],
         "broadcast: {broadcast:?}"
     );
 
@@ -1873,9 +1868,11 @@ async fn cold_start_backfills_genesis_slot() {
                 checkpoint,
                 ..
             } => {
-                assert!(
-                    sequencer.channel_history().is_none(),
-                    "finalized backfill does not know the live branch yet"
+                assert_eq!(
+                    sequencer.channel_history().is_some(),
+                    sequencer.is_ready(),
+                    "finalized backfill does not know the live branch yet, the block that \
+                     makes it ready does"
                 );
                 finalized_items.extend(finalized);
                 checkpoints.push(checkpoint);
@@ -3132,6 +3129,8 @@ async fn a_second_config_on_a_pending_config_position_is_refused() {
         "the position is taken while the first config pends: {second:?}"
     );
 }
+
+mod ready_checkpoint;
 
 /// The multi-sig prepare paths, driven through the handle against a channel
 /// holding one deposited note.

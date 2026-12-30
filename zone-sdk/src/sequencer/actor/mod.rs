@@ -121,8 +121,12 @@ where
     /// Convert a successfully-ingested block into the public event. Handles
     /// the readiness-transition special case: when this is the block that
     /// flips the sequencer to ready — or the one that completes a mid-life
-    /// reconnect — emit `Ready` first and buffer the `BlocksProcessed` for
-    /// the next drive turn.
+    /// reconnect — buffer `Ready` behind the `BlocksProcessed`.
+    ///
+    /// The `BlocksProcessed` has to be what this returns, never left in the
+    /// buffer: the state counts the block from here on, and so does the
+    /// checkpoint of every publish. A caller that got control back first
+    /// could store that checkpoint without having seen the block's events.
     fn finish_block_processing(&mut self, result: BlockEventResult) -> Option<Event> {
         // We just processed a live block end-to-end — cached `channel_state`,
         // `current_tip`, and `lib_slot` reflect chain state up to this block,
@@ -144,6 +148,14 @@ where
             self.buffered_events.push_back(ev);
         }
 
+        // Re-announce readiness after a mid-life reconnect: with funding
+        // configured, publishes fail fast with `Unavailable` while
+        // disconnected, so consumers need a positive "you can publish again"
+        // signal once a live block confirms the connection.
+        if became_ready || (reconnected && self.is_ready()) {
+            self.buffered_events.push_back(Event::Ready);
+        }
+
         // Failed posts (still `!posted`) get retried by the turn-change
         // handler and the `resubmit_interval` self-heal tick. Don't queue
         // unconditionally on every block.
@@ -154,14 +166,6 @@ where
         // arrives. Runs after the block event is queued so a turn change
         // is reported after the block that caused it.
         self.publish_channel_view();
-
-        // Re-announce readiness after a mid-life reconnect: with funding
-        // configured, publishes fail fast with `Unavailable` while
-        // disconnected, so consumers need a positive "you can publish again"
-        // signal once a live block confirms the connection.
-        if became_ready || (reconnected && self.is_ready()) {
-            return Some(Event::Ready);
-        }
 
         self.buffered_events.pop_front()
     }
