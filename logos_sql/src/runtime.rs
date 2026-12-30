@@ -85,7 +85,6 @@ pub fn spawn(
         command_rx,
         sequencer_ready: false,
         max_inscription_size: None,
-        ready_checkpoint_pending: false,
         ready_tx: Some(ready_tx),
         event_pending_retry: None,
         publish_state: PublishState::Idle,
@@ -220,7 +219,6 @@ struct Runtime {
     /// The most bytes an inscription may take in the era of the node's
     /// current slot, as last fetched: what writes and publications must fit.
     max_inscription_size: Option<u32>,
-    ready_checkpoint_pending: bool,
     ready_tx: Option<oneshot::Sender<()>>,
     event_pending_retry: Option<PendingEvent>,
     publish_state: PublishState,
@@ -472,7 +470,7 @@ impl Runtime {
             return Err(Error::PublishPending);
         }
 
-        if !self.sequencer_ready || self.ready_checkpoint_pending {
+        if !self.sequencer_ready {
             return Err(Error::SequencerNotReady);
         }
 
@@ -576,31 +574,20 @@ impl Runtime {
     }
 
     fn record_applied_event(&mut self, event: &Event) {
-        match event {
-            Event::Ready => {
-                // ZoneSDK queues the checkpoint for the block that made it
-                // ready behind this event. Publishing before consuming that
-                // checkpoint would let the older buffered value overwrite the
-                // checkpoint returned by the publish.
-                self.ready_checkpoint_pending = true;
-            }
-            Event::BlocksProcessed { .. } if self.ready_checkpoint_pending => {
-                self.ready_checkpoint_pending = false;
+        // ZoneSDK gives out the block that made it ready, with its checkpoint,
+        // before this event. No older checkpoint can then follow, and overwrite
+        // that of a publish.
+        if matches!(event, Event::Ready) && !self.sequencer_ready {
+            self.sequencer_ready = true;
 
-                if !self.sequencer_ready {
-                    self.sequencer_ready = true;
-
-                    if let Some(ready_tx) = self.ready_tx.take() {
-                        let _ = ready_tx.send(());
-                    }
-                }
+            if let Some(ready_tx) = self.ready_tx.take() {
+                let _ = ready_tx.send(());
             }
-            Event::BlocksProcessed { .. } | Event::TurnNotification { .. } => {}
         }
     }
 
     const fn can_publish(&self) -> bool {
-        !self.read_only && self.sequencer_ready && !self.ready_checkpoint_pending
+        !self.read_only && self.sequencer_ready
     }
 
     async fn advance_publish(
@@ -1552,25 +1539,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_waits_for_its_block_checkpoint_before_enabling_writes() {
+    async fn only_ready_enables_writes() {
         let (_dir, mut runtime, ready_rx) = runtime();
 
-        runtime.record_applied_event(&Event::Ready);
+        runtime.record_applied_event(&blocks_processed());
 
         assert!(!runtime.can_publish());
 
-        runtime.record_applied_event(&blocks_processed());
+        runtime.record_applied_event(&Event::Ready);
 
         assert!(runtime.can_publish());
         ready_rx.await.expect("runtime should announce readiness");
-
-        runtime.record_applied_event(&Event::Ready);
-
-        assert!(!runtime.can_publish());
-
-        runtime.record_applied_event(&blocks_processed());
-
-        assert!(runtime.can_publish());
     }
 
     #[tokio::test]
@@ -1605,7 +1584,6 @@ mod tests {
             command_rx,
             sequencer_ready: false,
             max_inscription_size: Some(MAX_INSCRIPTION_SIZE),
-            ready_checkpoint_pending: false,
             ready_tx: Some(ready_tx),
             event_pending_retry: None,
             publish_state: PublishState::Idle,
