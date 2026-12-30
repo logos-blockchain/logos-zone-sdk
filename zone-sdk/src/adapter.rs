@@ -3,13 +3,14 @@ use std::{collections::HashMap, pin::Pin};
 use async_trait::async_trait;
 use futures::{Stream, stream};
 use lb_common_http_client::{
-    ApiBlock, BlockInfo, ChainServiceInfo, CommonHttpClient, Error, Event, Events,
+    ApiBlock, ApiHeader, BlockInfo, ChainServiceInfo, CommonHttpClient, Error, Event, Events,
     ProcessedBlockEvent, Slot, TimeInfo, TxEventPayload,
 };
 use lb_core::{
+    block::{SignedHeader, UncleHeaders, body_root},
     crypto::Hash,
     events::{DepositRecreatedNotes, TxEvent},
-    header::HeaderId,
+    header::{Header, HeaderId},
     mantle::{
         SignedOps, Value,
         channel::ChannelState,
@@ -156,6 +157,41 @@ impl NodeHttpClient {
     }
 }
 
+/// `block` once its id is shown to commit to its header and operations, so that
+/// a parent, slot or operation of another block isn't taken for its own.
+///
+/// The id commits to neither the proofs of the operations nor the block's
+/// signature, which the node leaves out, so this is no check of either.
+fn checked_block(block: ApiBlock) -> Result<ApiBlock, Error> {
+    let header = hashed_header(&block.header);
+    let uncles = block
+        .uncle_headers
+        .iter()
+        .map(|uncle| SignedHeader::new(hashed_header(&uncle.header), uncle.signature))
+        .collect();
+    let is_committed = header.id() == block.header.id
+        && UncleHeaders::try_new(uncles, u8::MAX)
+            .is_ok_and(|uncles| body_root(&uncles, &block.transactions) == block.header.body_root);
+    if is_committed {
+        Ok(block)
+    } else {
+        Err(Error::Client(format!(
+            "block {} is not what its id commits to",
+            block.header.id
+        )))
+    }
+}
+
+/// `header` without the id the node gave it.
+fn hashed_header(header: &ApiHeader) -> Header {
+    Header::new(
+        header.parent_block,
+        header.body_root,
+        header.slot,
+        header.proof_of_leadership.clone(),
+    )
+}
+
 #[async_trait]
 impl Node for NodeHttpClient {
     async fn consensus_info(&self) -> Result<ChainServiceInfo, Error> {
@@ -187,7 +223,11 @@ impl Node for NodeHttpClient {
     }
 
     async fn block(&self, id: HeaderId) -> Result<Option<ApiBlock>, Error> {
-        self.client.get_block_by_id(self.base_url.clone(), id).await
+        let block = self
+            .client
+            .get_block_by_id(self.base_url.clone(), id)
+            .await?;
+        block.map(checked_block).transpose()
     }
 
     async fn block_events(&self, id: HeaderId) -> Result<Option<Events>, Error> {
@@ -207,7 +247,10 @@ impl Node for NodeHttpClient {
                 slot_from.into_inner(),
                 slot_to.into_inner(),
             )
-            .await
+            .await?
+            .into_iter()
+            .map(checked_block)
+            .collect()
     }
 
     async fn post_transaction(&self, tx: SignedOps<Unverified, StandardMode>) -> Result<(), Error> {
@@ -427,6 +470,34 @@ mod tests {
 
     use super::*;
     use crate::test_support::{MockNode, api_block, deposit_event, unverified_tx_with_ops};
+
+    #[test]
+    fn a_block_its_id_does_not_commit_to_is_refused() {
+        let channel_id = ChannelId::from([7; 32]);
+        let tx = |seed| {
+            let op = deposit_op(channel_id, seed, Metadata::new_unchecked(vec![1]));
+            unverified_tx_with_ops(vec![Op::ChannelDeposit(op)])
+        };
+        let mut sealed = api_block(0, 1, 5, vec![tx(1)]);
+        sealed.header.body_root = body_root(&UncleHeaders::empty(), &sealed.transactions);
+        sealed.header.id = hashed_header(&sealed.header).id();
+        checked_block(sealed.clone()).expect("the block of the id");
+
+        let altered: [fn(&mut ApiBlock); 4] = [
+            |block| block.header.id = HeaderId::from([9; 32]),
+            |block| block.header.parent_block = HeaderId::from([9; 32]),
+            |block| block.header.slot = Slot::from(6),
+            |block| block.transactions.clear(),
+        ];
+        for (at, alter) in altered.into_iter().enumerate() {
+            let mut block = sealed.clone();
+            alter(&mut block);
+            assert!(checked_block(block).is_err(), "alteration {at}");
+        }
+        let mut other_body = sealed;
+        other_body.transactions = vec![tx(2)];
+        assert!(checked_block(other_body).is_err());
+    }
 
     fn deposit_op(channel_id: ChannelId, input_seed: u32, metadata: Metadata) -> DepositOp {
         DepositOp {

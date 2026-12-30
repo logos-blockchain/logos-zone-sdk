@@ -34,8 +34,9 @@ use tracing::{debug, info, warn};
 
 use super::{
     TARGET,
+    anchor::Anchor,
     backfill::EraLimits,
-    block_fetch::{channel_configs, channel_inscriptions, classify_channel_tx},
+    block_fetch::{ReportedBlock, channel_configs, channel_inscriptions, classify_channel_tx},
     block_states::{ChannelTxKind, SharedTx},
     channel_wallet::select_channel_notes,
     client::SequencerClient,
@@ -56,6 +57,34 @@ use super::{
     },
 };
 use crate::{adapter, adapter::BoxStream};
+
+/// What the LIB of the sequencer's state is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StateLib {
+    /// The last finalized block processed.
+    Processed,
+    /// Where the node's LIB was, with no finalized block processed yet.
+    Unread,
+    /// Either, for a checkpoint with nothing read from the chain in it.
+    Unknown,
+}
+
+impl StateLib {
+    /// That of a sequencer started from `checkpoint`.
+    fn of(checkpoint: Option<&SequencerCheckpoint>) -> Self {
+        match checkpoint {
+            None => Self::Unread,
+            Some(cp)
+                if cp.last_msg_id == MsgId::root()
+                    && cp.finalized_config == MsgId::root()
+                    && cp.channel_notes.is_empty() =>
+            {
+                Self::Unknown
+            }
+            Some(_) => Self::Processed,
+        }
+    }
+}
 
 /// Zone sequencer.
 ///
@@ -140,6 +169,12 @@ pub struct ZoneSequencer<Node> {
     // Incremental backfill state — processes one batch per next_event() call
     pub(super) backfill_from: Option<Slot>,
     pub(super) backfill_to: Option<Slot>,
+    /// The walk from the LIB down that comes before any batch.
+    pub(super) backfill_anchor: Option<Anchor>,
+    /// The block each batch that has one ends with, the last batch first.
+    pub(super) backfill_batch_ends: Vec<ReportedBlock>,
+    pub(super) backfill_anchor_failures: u32,
+    pub(super) state_lib: StateLib,
     // True on cold start (no checkpoint), false otherwise. Tells
     // `setup_backfill_range` to include the genesis slot in the first
     // backfill range; cleared after that initial range is scheduled so
@@ -283,6 +318,7 @@ where
         config: SequencerConfig,
         checkpoint: Option<SequencerCheckpoint>,
     ) -> Self {
+        let state_lib = StateLib::of(checkpoint.as_ref());
         let (state, lib_slot, last_msg_id, backfill_from_genesis) = if let Some(cp) = checkpoint {
             info!(target: TARGET,
                 "Restoring from checkpoint: {} pending txs, lib={:?}, lib_slot={:?}",
@@ -358,6 +394,10 @@ where
             turn_boundary: None,
             backfill_from: None,
             backfill_to: None,
+            backfill_anchor: None,
+            backfill_batch_ends: Vec::new(),
+            backfill_anchor_failures: 0,
+            state_lib,
             backfill_from_genesis,
             event_tx,
             ready_tx,

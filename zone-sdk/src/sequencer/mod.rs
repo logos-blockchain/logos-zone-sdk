@@ -63,6 +63,7 @@
 //! to [`ZoneSequencer::init`] to resume.
 
 mod actor;
+mod anchor;
 mod backfill;
 mod block_fetch;
 mod block_states;
