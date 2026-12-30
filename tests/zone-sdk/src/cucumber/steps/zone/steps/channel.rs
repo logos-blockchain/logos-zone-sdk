@@ -3,9 +3,8 @@ use lb_core::mantle::ops::channel::deposit::Metadata;
 use super::{
     Step, StepResult, ZoneWorld, prepare_zone_channel_config, save_zone_checkpoint,
     sign_prepared_zone_channel_config, single_column_table, start_named_sequencer_with_startup,
-    submit_atomic_zone_deposit_transaction, submit_prepared_zone_channel_config,
-    submit_zone_channel_config, submit_zone_channel_split_transaction,
-    submit_zone_deposit_transaction, submit_zone_multi_deposit_transaction, when, zone_config_row,
+    submit_prepared_zone_channel_config, submit_zone_channel_config,
+    submit_zone_deposit_transaction, when, zone_config_row,
 };
 
 #[when(expr = "I save current checkpoint of sequencer {string} as {string}")]
@@ -201,101 +200,6 @@ async fn step_submit_zone_deposit_transaction(
         step,
         transaction_alias,
         channel_alias,
-        amount,
-        Metadata::new_unchecked(metadata.into_bytes()),
-    )
-    .await
-}
-
-#[when(
-    expr = "I submit zone deposit transaction {string} into channel of {string} consuming notes valued {string} with metadata {string}"
-)]
-async fn step_submit_zone_multi_deposit_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    transaction_alias: String,
-    channel_alias: String,
-    values: String,
-    metadata: String,
-) -> StepResult {
-    let input_values = values
-        .split(',')
-        .map(|part| part.trim().parse::<u64>())
-        .collect::<Result<Vec<_>, _>>()
-        .expect("deposit note values must be a comma-separated list of integers");
-    submit_zone_multi_deposit_transaction(
-        world,
-        step,
-        transaction_alias,
-        channel_alias,
-        input_values,
-        Metadata::new_unchecked(metadata.into_bytes()),
-    )
-    .await
-}
-
-#[when(
-    expr = "I submit zone deposit transaction {string} into channel of {string} consuming {int} notes of value {int} with metadata {string}"
-)]
-async fn step_submit_zone_bulk_deposit_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    transaction_alias: String,
-    channel_alias: String,
-    count: usize,
-    value: u64,
-    metadata: String,
-) -> StepResult {
-    let input_values = vec![value; count];
-    submit_zone_multi_deposit_transaction(
-        world,
-        step,
-        transaction_alias,
-        channel_alias,
-        input_values,
-        Metadata::new_unchecked(metadata.into_bytes()),
-    )
-    .await
-}
-
-#[when(expr = "sequencer {string} splits deposit {string} into {int} dust notes as {string}")]
-async fn step_submit_zone_channel_split_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    deposit_alias: String,
-    dust_count: usize,
-    transaction_alias: String,
-) -> StepResult {
-    submit_zone_channel_split_transaction(
-        world,
-        step,
-        &sequencer_alias,
-        &deposit_alias,
-        dust_count,
-        transaction_alias,
-    )
-    .await
-}
-
-#[when(
-    expr = "sequencer {string} submits atomic zone deposit transaction {string} with inscription {string} of {int} with metadata {string}"
-)]
-async fn step_submit_atomic_zone_deposit_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    transaction_alias: String,
-    message_alias: String,
-    amount: u64,
-    metadata: String,
-) -> StepResult {
-    submit_atomic_zone_deposit_transaction(
-        world,
-        step,
-        &sequencer_alias,
-        transaction_alias,
-        message_alias,
         amount,
         Metadata::new_unchecked(metadata.into_bytes()),
     )

@@ -4,7 +4,7 @@ use cucumber::gherkin::Step;
 use futures::future::join_all;
 use lb_common_http_client::CommonHttpClient;
 use lb_core::mantle::{
-    TxHash, Utxo,
+    TxHash,
     gas::GasCost,
     ops::channel::{VerifiedChannelKeys, deposit::Metadata, inscribe::Inscription},
 };
@@ -15,17 +15,13 @@ use lb_zone_sdk::{
     sequencer::{FundingConfig, ZoneSequencer},
 };
 use logos_blockchain_tests::{
-    common::{
-        mantle_inscription::make_inscription, manual_cluster::wait_for_height,
-        wallet::WalletReservedInputs,
-    },
+    common::manual_cluster::wait_for_height,
     cucumber::{
         error::{StepError, StepResult},
         steps::nodes::{
             NodesToStartUnordered, WalletStartInfo, set_deployment_config_override, start_node,
             start_nodes_order_respecting_dependencies,
         },
-        wallet::sync::current_available_utxos_for_wallet,
         world::WalletInfo,
     },
 };
@@ -37,9 +33,8 @@ use tokio::{
 use tracing::warn;
 
 use super::{
-    AtomicZoneDepositRequest, CustomRepublishDeps, DiscardedPayloads, PolicyRuntime,
-    PublishDeadline, ZoneAccountBalances, ZoneDeposit, build_zone_deposit,
-    build_zone_deposit_from_values, ensure_zone_messages_included,
+    CustomRepublishDeps, DiscardedPayloads, PolicyRuntime, PublishDeadline, ZoneAccountBalances,
+    ensure_zone_messages_included,
     errors::{log_step_error, zone_step_error},
     keygen, publish_message_with_retry,
     runner::{Event, PublishResult, SequencerCheckpoint, SequencerClient, ViewViolation},
@@ -47,7 +42,7 @@ use super::{
     start_custom_republish_policy, start_republish_lineage_policy, start_sequencer_event_loop,
     start_sorted_conflict_policy,
     steps::DEFAULT_ZONE_SEQUENCER,
-    submit_atomic_zone_deposit, submit_zone_channel_split, submit_zone_deposit,
+    submit_zone_deposit,
     tables::{ConcurrentZoneMessageRow, ZoneNodeResourcesRow, group_zone_messages_by_sequencer},
 };
 use crate::cucumber::{
@@ -55,8 +50,7 @@ use crate::cucumber::{
     world::{ZoneReaderConfig, ZoneWorld},
 };
 
-const ZONE_CHANNEL_WITHDRAW_THRESHOLD: u16 = 1;
-const ZONE_CHANNEL_DEPOSIT_THRESHOLD: u16 = 1;
+const ZONE_CHANNEL_CONFIG_THRESHOLD: u16 = 1;
 const SEQUENCER_READY_TIMEOUT: Duration = Duration::from_mins(2);
 const SEQUENCER_READY_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const SEQUENCER_READY_HEIGHT_ADVANCE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,10 +118,8 @@ mod sequencer;
 
 pub(super) use channel::{
     prepare_zone_channel_config, remember_published_zone_message, save_zone_checkpoint,
-    sign_prepared_zone_channel_config, stop_zone_sequencer, submit_atomic_zone_deposit_transaction,
-    submit_prepared_zone_channel_config, submit_zone_channel_config,
-    submit_zone_channel_split_transaction, submit_zone_deposit_transaction,
-    submit_zone_multi_deposit_transaction,
+    sign_prepared_zone_channel_config, stop_zone_sequencer, submit_prepared_zone_channel_config,
+    submit_zone_channel_config, submit_zone_deposit_transaction,
 };
 pub(super) use cluster::{
     register_zone_sequencers_with_shared_key, start_nodes_with_zone_resources,

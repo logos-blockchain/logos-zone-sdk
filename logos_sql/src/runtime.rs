@@ -751,7 +751,11 @@ mod tests {
 
     use lb_core::{
         era::ForkDigest,
-        mantle::{Op, SignedOps, ops::channel::inscribe::InscriptionOp, transactions::Ops},
+        mantle::{
+            Op, SignedOps,
+            ops::channel::inscribe::{InscriptionOp, MiniBlocks},
+            transactions::Ops,
+        },
     };
     use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519PublicKey};
     use lb_zone_sdk::{
@@ -810,6 +814,7 @@ mod tests {
                 inscription: Inscription::new_unchecked(payload),
                 parent: MsgId::root(),
                 signer: UnverifiedEd25519PublicKey::from_bytes(&[0; 32]).unwrap(),
+                mini_blocks: MiniBlocks::default(),
             })],
         ));
         let inscription = channel_inscriptions(&tx, channel_id).remove(0);
@@ -818,7 +823,6 @@ mod tests {
             pending_txs: vec![(inscription.tx_hash, tx)],
             lib: HeaderId::from([2; 32]),
             lib_slot: Slot::from(1),
-            channel_notes: Vec::new(),
             finalized_config: MsgId::root(),
             funding: Vec::new(),
         };
@@ -1650,7 +1654,6 @@ mod tests {
                 pending_txs: Vec::new(),
                 lib: HeaderId::from([1; 32]),
                 lib_slot: Slot::from(1),
-                channel_notes: Vec::new(),
                 finalized_config: MsgId::root(),
                 funding: Vec::new(),
             },

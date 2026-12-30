@@ -74,14 +74,13 @@ mod v1 {
         era::ForkDigest,
         header::HeaderId,
         mantle::{
-            Op, OpRef, SignedOps, Value,
-            ledger::{NoteId, verification_mode::StandardMode},
+            Op, OpRef, SignedOps,
+            ledger::verification_mode::StandardMode,
             ops::channel::MsgId,
             traits::MantleTx as _,
-            transactions::{MantleTxBuilder, TxDecodeContext, TxHash, states::Unverified},
+            transactions::{MantleTxBuilder, TxHash, states::Unverified},
         },
     };
-    use lb_key_management_system_service::keys::ZkPublicKey;
     use serde::{Deserialize, Serialize};
 
     use super::CheckpointError;
@@ -94,17 +93,8 @@ mod v1 {
         pub pending_txs: Vec<(TxHash, Vec<u8>)>,
         pub lib: HeaderId,
         pub lib_slot: Slot,
-        pub channel_notes: Vec<ChannelNote>,
         pub finalized_config: MsgId,
         pub funding: Vec<PendingFunding>,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    pub(super) struct ChannelNote {
-        pub note_id: NoteId,
-        pub value: Value,
-        pub pk: ZkPublicKey,
-        pub slot: Slot,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -128,7 +118,6 @@ mod v1 {
                     .collect(),
                 lib: checkpoint.lib,
                 lib_slot: checkpoint.lib_slot,
-                channel_notes: checkpoint.channel_notes.iter().map(Into::into).collect(),
                 finalized_config: checkpoint.finalized_config,
                 funding: checkpoint
                     .funding
@@ -149,12 +138,9 @@ mod v1 {
                 .pending_txs
                 .into_iter()
                 .map(|(tx_hash, bytes)| {
-                    SignedOps::<Unverified, StandardMode>::decode_all(
-                        &bytes,
-                        &TxDecodeContext::UNBOUNDED,
-                    )
-                    .map(|tx| (tx_hash, tx))
-                    .map_err(|source| CheckpointError::Transaction { tx_hash, source })
+                    SignedOps::<Unverified, StandardMode>::decode_all(&bytes, &u32::MAX)
+                        .map(|tx| (tx_hash, tx))
+                        .map_err(|source| CheckpointError::Transaction { tx_hash, source })
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Self {
@@ -162,11 +148,6 @@ mod v1 {
                 pending_txs,
                 lib: checkpoint.lib,
                 lib_slot: checkpoint.lib_slot,
-                channel_notes: checkpoint
-                    .channel_notes
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
                 finalized_config: checkpoint.finalized_config,
                 funding: checkpoint
                     .funding
@@ -174,28 +155,6 @@ mod v1 {
                     .map(TryInto::try_into)
                     .collect::<Result<_, _>>()?,
             })
-        }
-    }
-
-    impl From<&types::ChannelNote> for ChannelNote {
-        fn from(note: &types::ChannelNote) -> Self {
-            Self {
-                note_id: note.note_id,
-                value: note.value,
-                pk: note.pk,
-                slot: note.slot,
-            }
-        }
-    }
-
-    impl From<ChannelNote> for types::ChannelNote {
-        fn from(note: ChannelNote) -> Self {
-            Self {
-                note_id: note.note_id,
-                value: note.value,
-                pk: note.pk,
-                slot: note.slot,
-            }
         }
     }
 
@@ -237,7 +196,7 @@ mod v1 {
         builder: &MantleTxBuilder,
     ) -> Result<Vec<Vec<u8>>, CheckpointError> {
         let not_channel_ops = || CheckpointError::PreFundNotChannelOps { tx_hash };
-        if !builder.ledger_inputs().is_empty() || !builder.channel_multi_sig_proofs().is_empty() {
+        if !builder.funding_inputs().is_empty() || !builder.channel_multi_sig_proofs().is_empty() {
             return Err(not_channel_ops());
         }
         // The digest is not part of what is stored: the ops are encoded one
@@ -261,7 +220,7 @@ mod v1 {
         let ops = ops
             .iter()
             .map(|bytes| {
-                Op::decode_all(bytes, &TxDecodeContext::UNBOUNDED)
+                Op::decode_all(bytes, &u32::MAX)
                     .map_err(|source| CheckpointError::PreFund { tx_hash, source })
             })
             .collect::<Result<Vec<_>, _>>()?;

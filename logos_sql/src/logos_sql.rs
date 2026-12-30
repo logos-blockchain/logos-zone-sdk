@@ -12,7 +12,7 @@ use lb_zone_sdk::{
     node_types::ChannelId,
     sequencer::{FundingConfig, ZoneSequencer},
 };
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::Url;
 use rusqlite::Connection;
 
@@ -124,7 +124,7 @@ impl LogosSql {
             // Use a fresh key and inert funding; the runtime blocks publication.
             WriterConfig {
                 publication,
-                signing_key: Ed25519Key::generate(&mut OsRng),
+                signing_key: Ed25519Key::generate(&mut UnwrapErr(SysRng)),
                 funding: FundingConfig {
                     funding_pk: ZkPublicKey::zero(),
                     max_tx_fee: 0u64.into(),

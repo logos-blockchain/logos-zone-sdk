@@ -24,25 +24,20 @@ use tracing::{debug, error};
 
 use super::{
     TARGET,
-    block_states::{BlockChannelTx, ChannelTxKind, NoteOp, SharedTx},
-    channel_wallet::note_ops_from_txs,
+    block_states::{BlockChannelTx, ChannelTxKind, SharedTx},
     state::{ChannelUpdateInfo, Displaced, TxState},
     types::{
-        ChannelTransferInfo, ChannelUpdateTx, ConfigInfo, DepositInfo, Error, FinalizedOp,
-        FinalizedTx, InscriptionInfo, WithdrawInfo,
+        ChannelUpdateTx, ConfigInfo, DepositInfo, Error, FinalizedOp, FinalizedTx, InscriptionInfo,
+        WithdrawInfo,
     },
 };
-use crate::{
-    adapter,
-    adapter::{DepositEvents, DepositOpKey},
-};
+use crate::adapter;
 
 /// Result of processing a block event.
 pub(super) struct BlockEventResult {
     /// Finalized channel txs in tx/op execution order across blocks. Each
     /// [`FinalizedTx`] groups all channel-relevant ops from a single Mantle
-    /// tx — inscriptions (ours or others'), deposits (with `amount` from the
-    /// chain events API) and withdraws.
+    /// tx — inscriptions (ours or others'), deposits and withdraws.
     pub(super) finalized_items: Vec<FinalizedTx>,
     pub(super) channel_update: Option<ChannelUpdateInfo>,
     /// What the view held before this event, for [`common_prefix`].
@@ -117,27 +112,23 @@ struct PreparedBlockEvent<'a> {
     tip_backfill: Vec<BackfillBlock>,
     our_txs: Vec<TxHash>,
     channel_txs: Vec<BlockChannelTx>,
-    /// Channel-note ops of the live block, computed in the prepare phase.
-    note_ops: Vec<NoteOp>,
     /// Channel deposits of the live block.
     deposits: Vec<DepositInfo>,
 }
 
-/// A fetched block with what the apply phase needs from the node, so it
-/// runs without a fetch.
+/// A fetched block with its channel deposits extracted.
 struct BackfillBlock {
     block: ApiBlock,
-    note_ops: Vec<NoteOp>,
     deposits: Vec<DepositInfo>,
 }
 
 /// Process a block event. Returns finalized tx hashes and optional channel
 /// update.
 ///
-/// Returns [`Err`] if the LIB-range backfill (blocks or deposit events) fails
-/// for this event. On error, `state`, `current_tip`, and `lib_slot` are left
-/// untouched so the caller can drop the block stream and have the reconnect
-/// path retry this same event.
+/// Returns [`Err`] if the LIB-range backfill fails for this event. On error,
+/// `state`, `current_tip`, and `lib_slot` are left untouched so the caller
+/// can drop the block stream and have the reconnect path retry this same
+/// event.
 pub(super) async fn handle_block_event<Node>(
     event: &ProcessedBlockEvent,
     state: &mut Option<TxState>,
@@ -193,7 +184,7 @@ where
     } else {
         let blocks =
             walk_back_to_known(state, &finalized_block_ids, state_lib, parent_id, node).await?;
-        prepare_backfill_blocks(blocks, channel_id, node).await?
+        prepare_backfill_blocks(blocks, channel_id)
     };
 
     let our_txs: Vec<TxHash> = event
@@ -205,26 +196,10 @@ where
         .collect();
     let channel_txs = classify_channel_txs(&event.block.transactions, channel_id);
 
-    // Deposit events + wallet note ops for the live block: fetched here (the
-    // prepare phase) so the apply phase mutates state without any `.await`.
-    let deposit_events = fetch_block_deposit_events(
-        node,
-        event.block.header.id,
-        &event.block.transactions,
-        channel_id,
-    )
-    .await?;
-    let note_ops = note_ops_from_txs(
-        &event.block.transactions,
-        channel_id,
-        &deposit_events,
-        event.block.header.slot,
-    );
     let deposits = block_channel_deposits(
         &event.block.transactions,
         channel_id,
         event.block.header.slot,
-        &deposit_events,
     );
 
     // The reported tip can be a block whose own event never reached us: the
@@ -243,7 +218,7 @@ where
             Vec::new()
         } else {
             let blocks = walk_back_to_known(state, &known, state_lib, event.tip, node).await?;
-            prepare_backfill_blocks(blocks, channel_id, node).await?
+            prepare_backfill_blocks(blocks, channel_id)
         }
     };
 
@@ -258,7 +233,6 @@ where
         tip_backfill,
         our_txs,
         channel_txs,
-        note_ops,
         deposits,
     })
 }
@@ -270,9 +244,8 @@ fn block_channel_deposits(
     transactions: &[SignedOps<Unverified, StandardMode>],
     channel_id: ChannelId,
     l1_slot: Slot,
-    deposit_events: &DepositEvents,
 ) -> Vec<DepositInfo> {
-    extract_finalized_items(transactions, channel_id, l1_slot, deposit_events)
+    extract_finalized_items(transactions, channel_id, l1_slot)
         .into_iter()
         .flat_map(|item| item.ops)
         .filter_map(|op| match op {
@@ -300,7 +273,6 @@ fn apply_prepared_block_event(
         tip_backfill,
         our_txs,
         channel_txs,
-        note_ops,
         deposits,
     } = prepared;
 
@@ -349,7 +321,6 @@ fn apply_prepared_block_event(
         lib,
         our_txs,
         channel_txs,
-        note_ops,
         deposits,
     );
 
@@ -516,8 +487,6 @@ struct PreparedFinalizedBlock {
     our_txs: Vec<TxHash>,
     channel_txs: Vec<BlockChannelTx>,
     items: Vec<FinalizedTx>,
-    /// Channel-note ops of this finalized block.
-    note_ops: Vec<NoteOp>,
 }
 
 async fn prepare_finalized_blocks<Node>(
@@ -550,31 +519,14 @@ where
 
         let channel_txs = classify_channel_txs(&block.transactions, channel_id);
 
-        // Fetch + validate deposit events for this block BEFORE mutating
-        // state — on error we leave state untouched so the caller can retry.
-        let deposit_events =
-            fetch_block_deposit_events(node, block.header.id, &block.transactions, channel_id)
-                .await?;
-        let block_items = extract_finalized_items(
-            &block.transactions,
-            channel_id,
-            block.header.slot,
-            &deposit_events,
-        );
-
-        let note_ops = note_ops_from_txs(
-            &block.transactions,
-            channel_id,
-            &deposit_events,
-            block.header.slot,
-        );
+        let block_items =
+            extract_finalized_items(&block.transactions, channel_id, block.header.slot);
         prepared.push(PreparedFinalizedBlock {
             block_id: block.header.id,
             parent_id: block.header.parent_block,
             our_txs,
             channel_txs,
             items: block_items,
-            note_ops,
         });
     }
 
@@ -595,16 +547,15 @@ fn apply_finalized_blocks(
         result.items.extend(block.items);
 
         // Finalized history: each block becomes LIB as it is applied, so
-        // the finalized tips and notes, and a checkpoint taken between
-        // batches, cover what has been read. Its deposits reach the consumer
-        // through `items`.
+        // the finalized tips, and a checkpoint taken between batches, cover
+        // what has been read. Its deposits reach the consumer through
+        // `items`.
         state.process_block(
             block.block_id,
             block.parent_id,
             block.block_id,
             block.our_txs,
             block.channel_txs,
-            block.note_ops,
             Vec::new(),
         );
     }
@@ -644,25 +595,6 @@ where
     Ok(apply_finalized_blocks(state, prepared))
 }
 
-/// [`adapter::fetch_block_deposit_events`], failing with [`Error::Network`].
-async fn fetch_block_deposit_events<Node>(
-    node: &Node,
-    block_id: HeaderId,
-    transactions: &[SignedOps<Unverified, StandardMode>],
-    channel_id: ChannelId,
-) -> Result<DepositEvents, Error>
-where
-    Node: adapter::Node + Sync,
-{
-    adapter::fetch_block_deposit_events(node, block_id, transactions, channel_id)
-        .await
-        .map_err(|err| {
-            Error::Network(format!(
-                "failed to fetch events for block {block_id}: {err}"
-            ))
-        })
-}
-
 /// Walks `transactions` and groups channel-relevant ops per Mantle tx,
 /// preserving on-chain execution order both across and within txs.
 ///
@@ -676,13 +608,10 @@ where
 /// reorder — the trust assumption (each `ChannelInscribe`'s `parent` chains
 /// off the running tip) is asserted by [`classify_channel_txs`], which
 /// every caller runs on the same `transactions` before this walker.
-///
-/// Deposits without a matching event entry are skipped with a warning.
 fn extract_finalized_items(
     transactions: &[SignedOps<Unverified, StandardMode>],
     channel_id: ChannelId,
     l1_slot: Slot,
-    deposit_events: &DepositEvents,
 ) -> Vec<FinalizedTx> {
     let mut items: Vec<FinalizedTx> = Vec::new();
 
@@ -713,22 +642,12 @@ fn extract_finalized_items(
                     }));
                 }
                 OpRef::ChannelDeposit(deposit) if deposit.channel_id == channel_id => {
-                    let op_id = deposit.op_id();
-                    // `fetch_block_deposit_events` validates that every
-                    // channel-deposit op in the block has a matching event
-                    // entry before returning, so the lookup is infallible
-                    // here. A miss would be a caller-side bug.
-                    let event = deposit_events.get(&DepositOpKey { tx_hash, op_id }).expect(
-                        "deposit_events must contain every channel deposit op - \
-                         fetch_block_deposit_events invariant",
-                    );
                     ops.push(FinalizedOp::Deposit(DepositInfo {
                         tx_hash,
-                        op_id,
+                        op_id: deposit.op_id(),
                         channel_id,
                         inputs: deposit.inputs.clone(),
-                        notes: event.notes.clone(),
-                        amount: event.amount,
+                        outputs: deposit.outputs.clone(),
                         metadata: deposit.metadata.clone(),
                     }));
                 }
@@ -736,12 +655,6 @@ fn extract_finalized_items(
                     ops.push(FinalizedOp::Withdraw(WithdrawInfo {
                         tx_hash,
                         op: (*withdraw).clone(),
-                    }));
-                }
-                OpRef::ChannelTransfer(transfer) if transfer.channel_id == channel_id => {
-                    ops.push(FinalizedOp::ChannelTransfer(ChannelTransferInfo {
-                        tx_hash,
-                        op: (*transfer).clone(),
                     }));
                 }
                 _ => {}
@@ -803,42 +716,17 @@ where
     Ok(blocks)
 }
 
-/// Prepare each canonical-backfill block with its channel-note ops, and
-/// collect the deposits those blocks carry, in block order. Each block needs
-/// a deposit-events fetch, so this runs in the prepare phase, keeping apply
-/// await-free; a failed fetch fails the event, like the live block's.
-async fn prepare_backfill_blocks<Node>(
-    blocks: Vec<ApiBlock>,
-    channel_id: ChannelId,
-    node: &Node,
-) -> Result<Vec<BackfillBlock>, Error>
-where
-    Node: adapter::Node + Sync,
-{
-    let mut prepared = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let deposit_events =
-            fetch_block_deposit_events(node, block.header.id, &block.transactions, channel_id)
-                .await?;
-        let note_ops = note_ops_from_txs(
-            &block.transactions,
-            channel_id,
-            &deposit_events,
-            block.header.slot,
-        );
-        let deposits = block_channel_deposits(
-            &block.transactions,
-            channel_id,
-            block.header.slot,
-            &deposit_events,
-        );
-        prepared.push(BackfillBlock {
-            block,
-            note_ops,
-            deposits,
-        });
-    }
-    Ok(prepared)
+/// Pair each canonical-backfill block with the channel deposits it carries,
+/// in block order.
+fn prepare_backfill_blocks(blocks: Vec<ApiBlock>, channel_id: ChannelId) -> Vec<BackfillBlock> {
+    blocks
+        .into_iter()
+        .map(|block| {
+            let deposits =
+                block_channel_deposits(&block.transactions, channel_id, block.header.slot);
+            BackfillBlock { block, deposits }
+        })
+        .collect()
 }
 
 async fn fetch_backfill_block<Node>(node: &Node, block_id: HeaderId) -> Result<ApiBlock, Error>
@@ -868,11 +756,7 @@ fn apply_backfilled_block(
     channel_id: ChannelId,
     lib: HeaderId,
 ) {
-    let BackfillBlock {
-        block,
-        note_ops,
-        deposits,
-    } = backfill;
+    let BackfillBlock { block, deposits } = backfill;
     let block_id = block.header.id;
     let parent_id = block.header.parent_block;
 
@@ -886,15 +770,7 @@ fn apply_backfilled_block(
     let channel_txs = classify_channel_txs(&block.transactions, channel_id);
 
     // Use current state lib to avoid premature finalization
-    state.process_block(
-        block_id,
-        parent_id,
-        lib,
-        our_txs,
-        channel_txs,
-        note_ops,
-        deposits,
-    );
+    state.process_block(block_id, parent_id, lib, our_txs, channel_txs, deposits);
 }
 
 /// Classify a block's channel-touching txs in tx-then-op order: a `publish`
@@ -979,9 +855,6 @@ pub(super) fn classify_channel_tx(
                 });
             }
             OpRef::ChannelWithdraw(withdraw) if withdraw.channel_id == channel_id => {
-                fund_moves += 1;
-            }
-            OpRef::ChannelTransfer(transfer) if transfer.channel_id == channel_id => {
                 fund_moves += 1;
             }
             OpRef::Transfer(_) => transfers += 1,

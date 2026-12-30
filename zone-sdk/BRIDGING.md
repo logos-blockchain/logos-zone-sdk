@@ -5,19 +5,19 @@ A user guide for zone developers using the Zone SDK to move tokens between the L
 
 ## What "bridging" means here
 
-A **channel** on Logos Blockchain is both the message log a zone publishes to *and* the bridge between Logos Blockchain-side balances and Zone-side balances. A channel holds its funds as **channel notes**: ledger notes registered to the channel, which only the channel's accredited keys can spend. Deposits add channel notes; withdrawals release them. The zone is free to define how those funds map to its own internal accounts — the SDK only surfaces the on-chain events.
+A **channel** on Logos Blockchain is both the message log a zone publishes to *and* the bridge between Logos Blockchain-side balances and Zone-side balances. A channel holds its funds as **channel notes**: private notes whose commitments the chain keeps in the channel's note set, spendable only by the keys that hold them. Deposits add channel notes; withdrawals release them; moves inside the channel are the steps of an inscription's mini-blocks, each proven by the holder of the notes it spends. The zone is free to define how those funds map to its own internal accounts — the SDK only surfaces the on-chain events.
 
 Two directions:
 
-- **Deposit** (Blockchain -> Zone). A user deposits notes into a channel via [`ChannelDeposit`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#80b261aa09df8353814a81efe0fbd8ed). Each deposited note is re-created as a channel note. The zone sequencer observes the finalized deposit and credits the user inside the zone according to `ChannelDeposit.metadata`.
-- **Withdraw** (Zone -> Blockchain). The zone sequencer submits a `ChannelTransfer` that moves channel notes to the recipients, together with a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#cd7261aa09df83dd98b3017dafc37e87) that releases the recipients' notes, both signed by [`ChannelState.transfer_threshold`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca) accredited keys. The released notes become regular notes on the Blockchain, owned by the recipients' keys.
+- **Deposit** (Blockchain -> Zone). A user deposits into a channel via [`ChannelDeposit`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#80b261aa09df8353814a81efe0fbd8ed), which spends ledger notes and creates channel notes, revealing only the nullifiers it spends and the commitments it creates. The zone sequencer observes the finalized deposit and credits the user inside the zone according to `ChannelDeposit.metadata`.
+- **Withdraw** (Zone -> Blockchain). The holder of channel notes submits a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#cd7261aa09df83dd98b3017dafc37e87) that spends them and names the ledger notes they become, released once the era's withdrawal delay has passed.
 
-The Zone SDK is the client library for *zone-side* code: sequencers observing deposits, tracking the channel's notes and submitting withdraws, indexers replaying the message log.
+The Zone SDK is the client library for *zone-side* code: sequencers observing deposits and withdraws, indexers replaying the message log.
 
 
 ## Creating a channel
 
-Channels are not deployed by a separate transaction; Channels are created just-in-time on the first operation that references a previously unseen [`ChannelId`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca). A `ChannelId` is a 32-byte identifier chosen by the creator. Whoever signs that first operation becomes the sole accredited key, and the channel starts with `configuration_threshold = 1`, `transfer_threshold = 1`, and no channel notes.
+Channels are not deployed by a separate transaction; Channels are created just-in-time on the first operation that references a previously unseen [`ChannelId`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca). A `ChannelId` is a 32-byte identifier chosen by the creator. Whoever signs that first operation becomes the sole accredited key, and the channel starts with `configuration_threshold = 1` and no channel notes.
 
 From the Zone SDK, the steps are:
 
@@ -84,21 +84,21 @@ let mut sequencer =
 
 The bridging-relevant fields on [`ChannelState`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca) in the Mantle specification:
 
-| Field                | Purpose                                                              |
-| -------------------- | -------------------------------------------------------------------- |
-| `transfer_threshold` | Minimum number of accredited-key signatures needed to authorize a channel transfer or withdraw. |
-| `accredited_keys`    | The committee that may sign transfers and withdraws. |
+| Field                     | Purpose                                                              |
+| ------------------------- | -------------------------------------------------------------------- |
+| `accredited_keys`         | The committee that may inscribe and reconfigure the channel. |
+| `configuration_threshold` | Minimum number of accredited-key signatures needed to reconfigure the channel. |
 
-The channel's funds are not a field of `ChannelState`: they are the channel notes registered to it. A transfer or withdraw spends specific notes by id, so it cannot be replayed once those notes are gone.
+The channel's funds are not a field of `ChannelState`: they are the channel notes in its note set, held by whoever knows their openings, accredited or not. A withdraw or a step spends specific notes by nullifier, so it cannot be replayed once those notes are gone.
 
 
 ## Deposits: Bedrock -> zone
 
 ### What the Bedrock user submits
 
-The Bedrock user submits a transaction with a [`ChannelDeposit`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#80b261aa09df8353814a81efe0fbd8ed) operation, naming the target `channel`, the `inputs` notes being consumed, and opaque `metadata` the zone will interpret (e.g., the recipient address).
+The Bedrock user submits a transaction with a [`ChannelDeposit`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#80b261aa09df8353814a81efe0fbd8ed) operation, naming the target `channel`, the nullifiers of the ledger notes it spends, the commitments of the channel notes it creates, and opaque `metadata` the zone will interpret (e.g., the recipient address).
 
-The operation is proven with a `ZkSignature` over the consumed notes. On-chain execution spends the inputs and re-creates each one as a channel note with the same value and key.
+The operation is proven in zero knowledge over the notes it spends and creates; the chain learns neither their values nor their holders. The user's node wallet builds, funds, proves and signs the deposit from the amount, the holder key and the metadata (`POST /channel/prepare-deposit`), and the user submits the returned transaction.
 
 ### What the zone sequencer sees
 
@@ -114,8 +114,9 @@ if let Event::BlocksProcessed { finalized, .. } = event {
         for op in tx.ops {
             if let FinalizedOp::Deposit(deposit) = op {
                 println!(
-                    "Deposit of {} with metadata {:?}",
-                    deposit.amount, deposit.metadata,
+                    "Deposit of {} notes with metadata {:?}",
+                    deposit.outputs.len(),
+                    deposit.metadata,
                 );
             }
         }
@@ -125,107 +126,36 @@ if let Event::BlocksProcessed { finalized, .. } = event {
 
 ### Observing before finality
 
-`Event::BlocksProcessed` also carries `deposits`, the channel deposits observed in the block just processed, as `DepositInfo` with the deposit's `op_id`, `amount`, `metadata` and the channel notes it created. These are observations, not part of the channel view: a branch change can surface the same deposit again or reorg it out, so reconcile them against the finalized deposits above before crediting anything irreversibly.
+`Event::BlocksProcessed` also carries `deposits`, the channel deposits observed in the block just processed, as `DepositInfo` with the deposit's `op_id`, the nullifiers it spent (`inputs`), the commitments it created (`outputs`) and its `metadata`. These are observations, not part of the channel view: a branch change can surface the same deposit again or reorg it out, so reconcile them against the finalized deposits above before crediting anything irreversibly.
 
 ### The channel's notes
 
-The SDK tracks the channel notes the deposits create and the transfers and withdraws consume. `sequencer.channel_wallet()` (and `client.channel_wallet()` from outside the drive loop) returns a `ChannelWalletView`: the `finalized` notes, as of LIB, and the `unfinalized` notes added on the branch the sequencer follows. Each `ChannelNote` carries its `note_id`, `value`, `pk` and the slot it was created in. The finalized set is part of the `SequencerCheckpoint`, so a restored sequencer has it without replaying history.
+The chain keeps channel notes as commitments, so a deposit reveals neither the values nor the holders of the notes it creates, and the SDK does not track them. The wallet that holds a channel note — the node wallet, for a deposit prepared through the node — is the one that can spend it, in a step or in a withdraw.
 
 
 ## Withdrawals: Zone -> Blockchain
 
-A withdraw is initiated *inside the zone* and lands on-chain as two signed operations in one transaction:
+Funds leave the channel through a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#5de261aa09df8321b05401f2e8dea08b) that spends channel notes, by nullifier, and names the commitments of the ledger notes they become. The notes are released once the withdrawal is due, after the era's withdrawal delay, as regular notes owned by the recipients' keys.
 
-- a `ChannelTransfer` that spends channel notes covering the amount and creates the recipients' notes, plus any change, as new channel notes;
-- a [`ChannelWithdraw`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#5de261aa09df8321b05401f2e8dea08b) that names the recipients' notes by id and releases them, so they stay on-chain as regular notes owned by the recipients' keys.
-
-Each of the two carries a `ChannelMultiSigProof` with `ChannelState.transfer_threshold` signatures, at most one per accredited-key index. Because the inscription, the transfer and the withdraw share one transaction, they adopt/orphan/finalize as a unit — the zone block recording the withdraw and the on-chain debit cannot drift apart.
+Funds move *inside* the channel through the mini-blocks of an inscription: each `Step` spends channel notes and creates new ones, together with the zone message of the step, and the inscription's `ChannelInscribeProof` carries one zero-knowledge transfer proof per step next to the sequencer's signature. Because the steps share the inscription's transaction, the zone block and the moves it records adopt/orphan/finalize as a unit.
 
 ### Building a withdraw
 
-The sequencer builds the `ChannelTransferOp` and `ChannelWithdrawOp` itself, from the channel notes it tracks, and the Zone SDK provides the building blocks around them:
+Steps and withdraws are proven by the holder of the notes they spend, so the node wallet builds them from the channel notes it holds: `POST /channel/step` builds a step and `POST /channel/withdraw` builds, funds and submits a withdraw. The SDK's own publish path inscribes without steps (`ChannelInscribeProof::without_steps`), and the node submits a withdraw itself, so the two cannot be bundled into one transaction today.
 
-- `handle.prepare_tx(ops, inscription)` — build the unsigned `Ops` for arbitrary `ops` (including `ChannelTransfer` and `ChannelWithdraw`), with the inscription appended last, and return it plus this sequencer's own signature.
+For a transaction built outside the publish path, the Zone SDK provides the building blocks around it:
+
+- `handle.prepare_tx(ops, inscription)` — build the unsigned `Ops` for arbitrary `ops`, with the inscription appended last, and return it plus this sequencer's own signature.
 - `handle.sign_tx(&tx)` — sign a transaction prepared elsewhere, e.g. one proposed by another committee member.
-- `handle.submit_signed_tx(signed_tx, msg_id)` — submit once `ChannelState.transfer_threshold` signatures are gathered.
+- `handle.submit_signed_tx(signed_tx, msg_id)` — submit once every op carries its proof.
 
-With `transfer_threshold == 1` the proposing sequencer's own signature is the whole proof. Above that, no single sequencer can authorize a withdraw alone, and the committee transport (how proposals and signatures are exchanged) is outside the Zone SDK's scope.
-
-The proposing sequencer needs its own accredited-key index, surfaced on the sequencer's channel-view watch, and the channel notes that pay for the withdraw, chosen from `sequencer.channel_wallet()`:
-
-```rust
-use lb_core::mantle::{
-    Op, SignedOps,
-    ledger::{Inputs, Outputs},
-    ops::{
-        OpProof,
-        channel::{channel_transfer::ChannelTransferOp, withdraw::ChannelWithdrawOp},
-    },
-    transactions::OpProofs,
-};
-use lb_core::proofs::channel_multi_sig_proof::{
-    ChannelMultiSigProof, IndexedSignature, IndexedSignatures,
-};
-
-// 1. Read this sequencer's accredited-key index from the channel view,
-//    kept fresh by the drive loop.
-let view = sequencer.subscribe_channel_view().borrow().clone();
-let own_key_index = view.own_key_index.ok_or("not an accredited key")?;
-
-// 2. Build the unsigned tx and get this sequencer's own signature back. The
-//    transfer spends channel notes covering the amount and creates the
-//    recipients' notes, then any change, as channel notes; the withdraw
-//    releases the recipients' notes, whose ids come from the transfer.
-let transfer = ChannelTransferOp {
-    channel_id,
-    inputs: Inputs::try_new(channel_note_ids)?,
-    outputs: Outputs::try_new(recipient_notes_then_change)?,
-};
-let recipient_note_ids: Vec<_> = transfer
-    .utxos()
-    .take(recipient_count)
-    .map(|utxo| utxo.id())
-    .collect();
-let withdraw = ChannelWithdrawOp {
-    channel_id,
-    inputs: Inputs::try_new(recipient_note_ids)?,
-};
-let (tx, msg_id, own_sig) = sequencer.handle().prepare_tx(
-    [Op::ChannelTransfer(transfer), Op::ChannelWithdraw(withdraw)].into(),
-    inscription_payload,
-)?;
-
-// 3. Hand `tx` to the other accredited signers and collect their
-//    `IndexedSignature`s. Transport is application-defined.
-let signatures: Vec<IndexedSignature> = collect_signatures_from_committee(
-    &tx,
-    IndexedSignature::new(own_key_index, own_sig.clone()),
-).await?;
-
-// 4. Assemble the threshold proof and submit. `IndexedSignatures` orders the
-//    signatures by key index and refuses a second signature for the same key.
-//    The transfer and the withdraw sign the same tx hash, so they share the
-//    proof; the inscription, last in `tx`, carries this sequencer's signature.
-let signatures = IndexedSignatures::try_from_iter(signatures.into_iter().map(Into::into))?;
-let channel_proof = ChannelMultiSigProof::new(signatures);
-let signed_tx = SignedOps::from_parts(
-    tx,
-    OpProofs::from([
-        OpProof::ChannelMultiSigProof(channel_proof.clone()),
-        OpProof::ChannelMultiSigProof(channel_proof),
-        OpProof::Ed25519Sig(own_sig),
-    ]),
-)?;
-let (result, checkpoint) = sequencer
-    .handle()
-    .submit_signed_tx(signed_tx, msg_id)?;
-```
+The committee transport (how proposals and signatures are exchanged) is outside the Zone SDK's scope.
 
 #### Observing the result
 
 `submit_signed_tx` returns the `PublishResult` synchronously. The SDK treats the caller-built tx as opaque, so `PublishResult.tx` is an `InscriptionInfo` regardless of the underlying ops. Persist it as your outbox. The SDK never re-funds a caller-built tx: one that stays unmined past `stale_refund_slots` is dropped and reported in `channel_update.orphaned()` under the `tx_hash` you submitted, so that hash is a stable key here. A retry you prepare afterwards chains on the parent of that moment and is a new message, with a new `this_msg` and a new hash, that your outbox has to associate with the original intent itself.
 
-The same tx later resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes: `FinalizedOp::ChannelTransfer`, `FinalizedOp::Withdraw` and `FinalizedOp::Inscription` appear in one `tx.ops`. Match the inscription's `this_msg` against your outbox and iterate the ops.
+A withdraw resurfaces in `Event::BlocksProcessed.finalized` once the block containing it finalizes, as `FinalizedOp::Withdraw` next to the other ops of its transaction. Iterate the ops:
 
 ```rust
 use lb_zone_sdk::sequencer::{Event, FinalizedOp};
@@ -235,15 +165,11 @@ if let Event::BlocksProcessed { finalized, .. } = event {
         for op in tx.ops {
             match op {
                 FinalizedOp::Inscription(info) => {
-                    // The zone block carried with the withdraw.
+                    // A zone block of the same transaction.
                     println!("Inscribed {:?} in tx {:?}", info.this_msg, info.tx_hash);
                 }
-                FinalizedOp::ChannelTransfer(transfer) => {
-                    // The channel notes moved to the recipients.
-                    println!("Transferred {:?} in tx {:?}", transfer.op, transfer.tx_hash);
-                }
                 FinalizedOp::Withdraw(withdrawal) => {
-                    // The recipients' notes released from the channel.
+                    // The channel notes spent and the ledger notes released.
                     println!("Withdrawn {:?} in tx {:?}", withdrawal.op, withdrawal.tx_hash);
                 }
                 _ => {}
@@ -255,4 +181,4 @@ if let Event::BlocksProcessed { finalized, .. } = event {
 
 ### Reorgs and republish
 
-If a withdraw tx leaves the channel view — mined and reorged out, or never mined and shed once its parent slot was consumed by a competing entry — the SDK reports it via the `channel_update` field of `Event::BlocksProcessed`: the update is a `ChannelUpdate::Conflict` and the tx is in its `orphaned` list, reachable through `channel_update.orphaned()`, as `ChannelUpdateTx::Custom(signed_tx)`. The original signed transaction is no longer valid and the SDK cannot re-sign it: recovery means re-running the `prepare_tx` → collect-signatures → `submit_signed_tx` flow against the fresh parent, with channel notes that are still unspent.
+If a withdraw tx leaves the channel view — mined and reorged out, or never mined and shed once its parent slot was consumed by a competing entry — the SDK reports it via the `channel_update` field of `Event::BlocksProcessed`: the update is a `ChannelUpdate::Conflict` and the tx is in its `orphaned` list, reachable through `channel_update.orphaned()`, as `ChannelUpdateTx::Custom(signed_tx)`. The original signed transaction is no longer valid and the SDK cannot re-sign it: recovery means re-running the `prepare_tx` → collect-proofs → `submit_signed_tx` flow against the fresh parent, with channel notes that are still unspent.

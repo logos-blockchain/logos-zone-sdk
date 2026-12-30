@@ -24,7 +24,7 @@ lb-zone-sdk                 = { workspace = true }
 logos-blockchain-tests      = { workspace = true }
 logos-blockchain-zone-tests = { workspace = true }
 logos-sql                   = { workspace = true }
-rand                        = { workspace = true }
+rand                        = { features = ["std_rng"], workspace = true }
 rusqlite                    = { workspace = true }
 serde                       = { features = ["derive"], workspace = true }
 serde_json                  = { workspace = true }

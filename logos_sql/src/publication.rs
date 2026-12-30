@@ -102,7 +102,7 @@ impl Publication {
 
 #[cfg(test)]
 mod tests {
-    use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use rusqlite::types::Value;
 
     use super::Publication;

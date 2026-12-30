@@ -66,7 +66,6 @@ mod actor;
 mod backfill;
 mod block_fetch;
 mod block_states;
-mod channel_wallet;
 mod checkpoint;
 mod client;
 mod handle;
@@ -101,9 +100,9 @@ pub use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519Pu
 // only the hash of ops the holder has read.
 pub use tx_builder::{sign_inspected, sign_prepared};
 pub use types::{
-    ChannelNote, ChannelTransferInfo, ChannelUpdate, ChannelUpdateTx, ChannelWalletView,
-    ConfigInfo, DepositInfo, Error, Event, FinalizedOp, FinalizedTx, FundingConfig,
-    InscriptionInfo, PendingFunding, PreparedChannelConfig, PublishResult, SequencerChannelView,
-    SequencerCheckpoint, SequencerConfig, TurnNotification, WithdrawInfo,
+    ChannelUpdate, ChannelUpdateTx, ConfigInfo, DepositInfo, Error, Event, FinalizedOp,
+    FinalizedTx, FundingConfig, InscriptionInfo, PendingFunding, PreparedChannelConfig,
+    PublishResult, SequencerChannelView, SequencerCheckpoint, SequencerConfig, TurnNotification,
+    WithdrawInfo,
 };
 pub use zone_sequencer::ZoneSequencer;

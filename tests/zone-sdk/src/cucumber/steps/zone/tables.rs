@@ -62,7 +62,7 @@ pub(super) struct ZoneConfigRow {
 
 pub(super) struct ZoneNodeResourcesRow {
     pub node_name: String,
-    pub account_index: usize,
+    pub account_index: u64,
     pub wallet_name: String,
     pub connected_to: Option<String>,
     pub sequencers: Vec<String>,

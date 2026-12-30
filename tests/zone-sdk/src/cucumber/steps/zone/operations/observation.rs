@@ -4,7 +4,7 @@ use super::*;
 #[must_use]
 pub fn keygen() -> Ed25519Key {
     let mut key_bytes = [0u8; 32];
-    thread_rng().fill(&mut key_bytes);
+    rand::fill(&mut key_bytes);
     Ed25519Key::from_bytes(&key_bytes)
 }
 
@@ -291,124 +291,39 @@ async fn count_indexed_payload(
     )
 }
 
-/// Polls until the wallet holds exactly the given number of finalized and
-/// unfinalized notes — an exact-count check that catches double-counting.
-pub async fn wait_for_channel_wallet_counts(
-    client: &SequencerClient,
-    finalized: usize,
-    unfinalized: usize,
-    duration: Duration,
-) -> Result<(), ZoneTestError> {
-    timeout(duration, async {
-        loop {
-            let view =
-                client
-                    .channel_wallet()
-                    .await
-                    .map_err(|error| ZoneTestError::ChannelWallet {
-                        message: error.to_string(),
-                    })?;
-            if view.finalized.len() == finalized && view.unfinalized.len() == unfinalized {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .map_err(|_| ZoneTestError::ChannelWalletTimeout)?
-}
-
-/// Polls the sequencer's channel wallet until a note of `value` is present.
-/// With `finalized_only`, only the finalized layer counts.
-pub async fn wait_for_channel_wallet_note(
-    client: &SequencerClient,
-    value: Value,
-    finalized_only: bool,
-    duration: Duration,
-) -> Result<(), ZoneTestError> {
-    timeout(duration, async {
-        loop {
-            let view =
-                client
-                    .channel_wallet()
-                    .await
-                    .map_err(|error| ZoneTestError::ChannelWallet {
-                        message: error.to_string(),
-                    })?;
-            let unfinalized = (!finalized_only)
-                .then_some(view.unfinalized.iter())
-                .into_iter()
-                .flatten();
-            if view
-                .finalized
-                .iter()
-                .chain(unfinalized)
-                .any(|note| note.value == value)
-            {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .map_err(|_| ZoneTestError::ChannelWalletTimeout)?
-}
-
-/// Waits until the finalized channel history contains the expected channel
-/// deposit, including its amount.
+/// Waits until the finalized channel history contains the deposit submitted
+/// as `tx_hash`, carrying `metadata`.
 pub async fn wait_for_deposit(
     reader: &ZoneReaderConfig,
-    expected: &DepositOp,
-    expected_amount: Value,
+    tx_hash: TxHash,
+    metadata: &Metadata,
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
-    poll_replayed_history_until(reader, duration, ZoneTestError::IndexerTimeout, |op| {
-        matches!(op, FinalizedOp::Deposit(deposit)
-            if deposit.inputs == expected.inputs
-                && deposit.amount == expected_amount
-                && deposit.metadata == expected.metadata)
+    poll_replayed_history_until(reader, duration, ZoneTestError::IndexerTimeout, |tx| {
+        is_deposit(tx, tx_hash, metadata)
     })
     .await
 }
 
-/// Waits until the finalized channel history contains a channel transfer whose
-/// input set has exactly `expected_inputs` notes.
-///
-/// This is the on-chain record of the withdrawal's note selection: in the
-/// dust-flood scenario it proves best-fit largest-first consumed a single
-/// covering note rather than sweeping the >255-note dust flood into a transfer
-/// the ledger would reject.
-pub async fn wait_for_channel_transfer_input_count(
-    reader: &ZoneReaderConfig,
-    expected_inputs: usize,
-    timeout_duration: Duration,
-) -> Result<(), ZoneTestError> {
-    poll_replayed_history_until(
-        reader,
-        timeout_duration,
-        ZoneTestError::IndexerTimeout,
-        move |op| {
-            matches!(op, FinalizedOp::ChannelTransfer(transfer)
-                if transfer.op.inputs.len() == expected_inputs)
-        },
-    )
-    .await
+/// Whether `tx` is the deposit submitted as `tx_hash` with `metadata`.
+fn is_deposit(tx: &FinalizedTx, tx_hash: TxHash, metadata: &Metadata) -> bool {
+    tx.tx_hash == tx_hash
+        && tx
+            .ops
+            .iter()
+            .any(|op| matches!(op, FinalizedOp::Deposit(deposit) if deposit.metadata == *metadata))
 }
 
 async fn poll_replayed_history_until(
     reader: &ZoneReaderConfig,
     duration: Duration,
     timeout_error: ZoneTestError,
-    mut predicate: impl FnMut(&FinalizedOp) -> bool,
+    mut predicate: impl FnMut(&FinalizedTx) -> bool,
 ) -> Result<(), ZoneTestError> {
     timeout(duration, async {
         loop {
             let history = replay_finalized_history(reader).await?;
-            if history
-                .iter()
-                .flat_map(|tx| tx.ops.iter())
-                .any(&mut predicate)
-            {
+            if history.iter().any(&mut predicate) {
                 return Ok(());
             }
 
@@ -419,22 +334,18 @@ async fn poll_replayed_history_until(
     .map_err(|_| timeout_error)?
 }
 
-/// Waits until the sequencer's event stream surfaces the expected deposit
-/// in [`Event::BlocksProcessed::finalized`] (matched by `inputs`, `amount`,
-/// and `metadata`). Drains the events channel as it goes — call this after
-/// any earlier event consumers in the scenario have moved past the relevant
-/// publish events.
+/// Waits until the sequencer's event stream surfaces the deposit submitted as
+/// `tx_hash` in [`Event::BlocksProcessed::finalized`]. Drains the events
+/// channel as it goes — call this after any earlier event consumers in the
+/// scenario have moved past the relevant publish events.
 pub async fn wait_for_finalized_deposit_via_sequencer(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
-    expected: &DepositOp,
-    expected_amount: Value,
+    tx_hash: TxHash,
+    metadata: &Metadata,
     duration: Duration,
 ) -> Result<(), ZoneTestError> {
-    poll_sequencer_finalized_until(events, duration, ZoneTestError::IndexerTimeout, |op| {
-        matches!(op, FinalizedOp::Deposit(d)
-            if d.inputs == expected.inputs
-                && d.amount == expected_amount
-                && d.metadata == expected.metadata)
+    poll_sequencer_finalized_until(events, duration, ZoneTestError::IndexerTimeout, |tx| {
+        is_deposit(tx, tx_hash, metadata)
     })
     .await
 }
@@ -443,7 +354,7 @@ async fn poll_sequencer_finalized_until(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     duration: Duration,
     timeout_error: ZoneTestError,
-    mut predicate: impl FnMut(&FinalizedOp) -> bool,
+    mut predicate: impl FnMut(&FinalizedTx) -> bool,
 ) -> Result<(), ZoneTestError> {
     timeout(duration, async {
         loop {
@@ -460,10 +371,8 @@ async fn poll_sequencer_finalized_until(
             let Event::BlocksProcessed { finalized, .. } = event else {
                 continue;
             };
-            for tx in finalized {
-                if tx.ops.iter().any(&mut predicate) {
-                    return Ok(());
-                }
+            if finalized.iter().any(&mut predicate) {
+                return Ok(());
             }
         }
     })

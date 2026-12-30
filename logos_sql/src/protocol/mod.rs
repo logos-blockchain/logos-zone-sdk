@@ -8,7 +8,7 @@ use std::{
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
 use lb_binary_codec::canonical::{BinaryDecode, BinaryEncode};
 use lb_utils::bounded::{NonEmptyBoundedVec, UpperBoundedVec};
-use rand::RngCore as _;
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 use rusqlite::types::{ToSql, ToSqlOutput, Value};
 
 use crate::error::Error;
@@ -48,7 +48,7 @@ impl Display for TxId {
 impl TxId {
     pub(crate) fn generate() -> Self {
         let mut bytes = [0; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut bytes);
 
         Self(bytes)
     }
@@ -419,7 +419,7 @@ pub fn is_logos_sql_payload(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use lb_binary_codec::canonical::BinaryEncode as _;
-    use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use rusqlite::types::Value;
 
     use super::{

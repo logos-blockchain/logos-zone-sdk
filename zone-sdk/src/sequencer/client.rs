@@ -13,8 +13,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::{
     types::{
-        ChannelWalletView, Error, Event, PreparedChannelConfig, SequencerChannelView,
-        SequencerCheckpoint, TurnNotification,
+        Error, Event, PreparedChannelConfig, SequencerChannelView, SequencerCheckpoint,
+        TurnNotification,
     },
     zone_sequencer::ActorRequest,
 };
@@ -81,7 +81,6 @@ impl SequencerClient {
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<(PublishReceipt, SignedOps<Unverified, StandardMode>), Error> {
         let (response_tx, response_rx) = oneshot::channel();
         self.send(ActorRequest::ChannelConfig {
@@ -89,7 +88,6 @@ impl SequencerClient {
             posting_timeframe,
             posting_timeout,
             configuration_threshold,
-            transfer_threshold,
             response_tx,
         })?;
         Self::recv(response_rx).await?
@@ -105,7 +103,6 @@ impl SequencerClient {
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<PreparedChannelConfig, Error> {
         let (response_tx, response_rx) = oneshot::channel();
         self.send(ActorRequest::PrepareChannelConfig {
@@ -113,7 +110,6 @@ impl SequencerClient {
             posting_timeframe,
             posting_timeout,
             configuration_threshold,
-            transfer_threshold,
             response_tx,
         })?;
         Self::recv(response_rx).await?
@@ -183,14 +179,6 @@ impl SequencerClient {
             response_tx,
         })?;
         Self::recv(response_rx).await?
-    }
-
-    /// The channel's tracked note set, served by the drive task — see
-    /// [`super::ZoneSequencer::channel_wallet`].
-    pub async fn channel_wallet(&self) -> Result<ChannelWalletView, Error> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.send(ActorRequest::ChannelWallet { response_tx })?;
-        Self::recv(response_rx).await
     }
 
     /// Subscribe to the broadcast channel of events.

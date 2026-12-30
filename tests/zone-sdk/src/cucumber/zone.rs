@@ -4,10 +4,7 @@ use std::{
 };
 
 use lb_core::{
-    mantle::{
-        Utxo, Value,
-        ops::channel::{ChannelId, MsgId, deposit::DepositOp, inscribe::Inscription},
-    },
+    mantle::ops::channel::{ChannelId, MsgId, deposit::Metadata, inscribe::Inscription},
     proofs::channel_multi_sig_proof::IndexedSignatures,
 };
 use lb_key_management_system_service::keys::{Ed25519Key, Ed25519PublicKey};
@@ -91,11 +88,8 @@ pub struct ZoneState {
     view_violations: HashMap<String, Vec<ZoneViewViolation>>,
     default_sequencer_alias: Option<String>,
     published_messages: HashMap<String, ZonePublishedMessage>,
-    submitted_deposits: HashMap<String, (DepositOp, Value)>,
-    /// The channel notes each deposit re-created, keyed by deposit alias — so a
-    /// later channel split transfer can spend them without waiting on the
-    /// indexer.
-    deposit_channel_notes: HashMap<String, Vec<Utxo>>,
+    /// The tx hash and metadata of each submitted deposit, by alias.
+    submitted_deposits: HashMap<String, (TxHash, Metadata)>,
     account_balances: HashMap<String, i64>,
     published_order: Vec<String>,
     saved_checkpoints: HashMap<String, SequencerCheckpoint>,
@@ -271,32 +265,19 @@ impl ZoneState {
         }
     }
 
-    pub fn remember_submitted_deposit(&mut self, alias: String, deposit: DepositOp, amount: Value) {
-        self.submitted_deposits.insert(alias, (deposit, amount));
-    }
-
-    pub fn remember_deposit_channel_notes(&mut self, alias: String, channel_notes: Vec<Utxo>) {
-        self.deposit_channel_notes.insert(alias, channel_notes);
-    }
-
-    pub fn resolve_deposit_channel_notes(
-        &self,
-        alias: impl AsRef<str>,
-    ) -> Result<&[Utxo], StepError> {
-        let alias = alias.as_ref();
-
-        self.deposit_channel_notes
-            .get(alias)
-            .map(Vec::as_slice)
-            .ok_or(StepError::LogicalError {
-                message: format!("Zone deposit channel notes for alias '{alias}' not found"),
-            })
+    pub fn remember_submitted_deposit(
+        &mut self,
+        alias: String,
+        tx_hash: TxHash,
+        metadata: Metadata,
+    ) {
+        self.submitted_deposits.insert(alias, (tx_hash, metadata));
     }
 
     pub fn resolve_submitted_deposit(
         &self,
         alias: impl AsRef<str>,
-    ) -> Result<&(DepositOp, Value), StepError> {
+    ) -> Result<&(TxHash, Metadata), StepError> {
         let alias = alias.as_ref();
 
         self.submitted_deposits
@@ -701,7 +682,6 @@ impl ZoneState {
         self.sequencers.clear();
         self.published_messages.clear();
         self.submitted_deposits.clear();
-        self.deposit_channel_notes.clear();
         self.account_balances.clear();
         self.published_order.clear();
         self.saved_checkpoints.clear();

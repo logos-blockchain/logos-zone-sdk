@@ -24,7 +24,7 @@ lb-testing-framework             = { workspace = true }
 lb-utils                         = { workspace = true }
 lb-zone-sdk                      = { workspace = true }
 logos-blockchain-tests           = { workspace = true }
-rand                             = { workspace = true }
+rand                             = { features = ["thread_rng"], workspace = true }
 reqwest                          = { workspace = true }
 thiserror                        = { workspace = true }
 tokio                            = { workspace = true }

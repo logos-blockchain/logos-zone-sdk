@@ -3,18 +3,18 @@ use std::time::Duration;
 use lb_common_http_client::Slot;
 use lb_core::{
     crypto::Hash,
-    events::DepositRecreatedNotes,
     header::HeaderId,
     mantle::{
         SignedOps, Value,
-        channel::ChannelState,
+        channel::ChannelData,
         gas::GasCost,
-        ledger::{Inputs, NoteId, verification_mode::StandardMode},
+        ledger::verification_mode::StandardMode,
+        notes::{InputNullifiers, OutputCommitments},
         ops::{
             Op, OpProof,
             channel::{
-                ChannelId, MsgId, channel_transfer::ChannelTransferOp, config::ChannelConfigOp,
-                deposit::Metadata, inscribe::Inscription, withdraw::ChannelWithdrawOp,
+                ChannelId, MsgId, config::ChannelConfigOp, deposit::Metadata,
+                inscribe::Inscription, withdraw::ChannelWithdrawOp,
             },
         },
         traits::Hashable as _,
@@ -55,8 +55,6 @@ pub struct SequencerCheckpoint {
     pub lib: HeaderId,
     /// Last known LIB slot (for backfill range queries).
     pub lib_slot: Slot,
-    /// Finalized channel notes as of `lib`.
-    pub channel_notes: Vec<ChannelNote>,
     /// The finalized config-lineage tip as of `lib`. Restored so
     /// `config_tip_at` keeps resolving the right config parent after a warm
     /// restart, once the config's block has been pruned below LIB.
@@ -324,7 +322,7 @@ impl SequencerConfig {
 #[derive(Clone, Debug)]
 pub struct SequencerChannelView {
     pub channel_id: ChannelId,
-    pub channel: Option<ChannelState>,
+    pub channel: Option<ChannelData>,
     pub current_slot: Slot,
     pub own_key_index: Option<u16>,
     pub authorized_key_index: Option<u16>,
@@ -594,8 +592,9 @@ pub struct WithdrawInfo {
 
 /// A channel deposit observed in an L1 block.
 ///
-/// Sequencers do not publish deposits — these are pure observations enriched
-/// with the deposit `amount` from the chain events API. Reported in
+/// Sequencers do not publish deposits — these are pure observations. A
+/// deposit reveals the nullifiers it spent and the commitments of the notes
+/// it put in the channel, never their values. Reported in
 /// `BlocksProcessed::deposits` each time its block joins the canonical chain,
 /// like an adopted inscription, and in `finalized` once final.
 #[derive(Debug, Clone)]
@@ -606,60 +605,12 @@ pub struct DepositInfo {
     pub op_id: Hash,
     /// Target channel.
     pub channel_id: ChannelId,
-    /// Notes consumed by the deposit (spent-once at the UTXO layer).
-    pub inputs: Inputs,
-    /// The channel notes the deposit re-created its inputs as, sourced from
-    /// the block's events. These carry new `NoteId`s and are what the channel
-    /// now owns.
-    pub notes: DepositRecreatedNotes,
-    /// Total value deposited, sourced from the block's events.
-    pub amount: Value,
+    /// The nullifiers of the notes the deposit spent.
+    pub inputs: InputNullifiers,
+    /// The commitments of the notes the deposit put in the channel.
+    pub outputs: OutputCommitments,
     /// Opaque metadata associated with this deposit.
     pub metadata: Metadata,
-}
-
-/// A channel transfer observed on chain: channel notes consumed and
-/// re-created under new keys/denominations by the channel committee.
-#[derive(Debug, Clone)]
-pub struct ChannelTransferInfo {
-    /// Transaction hash that contained this transfer op.
-    pub tx_hash: TxHash,
-    /// The transfer op (`channel_id`, inputs, outputs).
-    pub op: ChannelTransferOp,
-}
-
-/// A note owned by the channel, as reconstructed from block data.
-///
-/// Every note carries its exact `value`, owning `pk`, and creation `slot`:
-/// deposits publish value and pk per note in the deposit event
-/// (`TxEventPayload::Deposit`), `ChannelTransfer` outputs carry full notes, and
-/// the slot comes from the block the note was created in. Tracking each note
-/// individually — rather than as an aggregate group — is what lets a withdrawal
-/// client apply a per-note dust policy (by value and age) under a
-/// permissionless deposit stream.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ChannelNote {
-    pub note_id: NoteId,
-    /// The note's value.
-    pub value: Value,
-    /// The key holding the note's `PoS` participation power.
-    pub pk: ZkPublicKey,
-    /// The block slot the note was created in — its age reference. A note's age
-    /// at any tip is that tip's slot minus this. Chain-anchored, so it is
-    /// deterministic and survives sequencer restarts.
-    pub slot: Slot,
-}
-
-/// The channel's note set as tracked from block data.
-///
-/// `finalized` holds notes created below LIB and unspent at the tracked tip
-/// — immune to reorgs. `unfinalized` holds notes created above LIB on the
-/// tracked branch; they can disappear on a branch change (their ids are
-/// branch-stable, so a re-included op recreates the same ids).
-#[derive(Debug, Clone, Default)]
-pub struct ChannelWalletView {
-    pub finalized: Vec<ChannelNote>,
-    pub unfinalized: Vec<ChannelNote>,
 }
 
 /// A finalized Mantle tx that touched our channel.
@@ -685,8 +636,7 @@ pub struct FinalizedTx {
 pub enum FinalizedOp {
     /// Any inscription on the channel — ours or another sequencer's.
     Inscription(InscriptionInfo),
-    /// A finalized L1 deposit on the channel, with `amount` populated from
-    /// the chain events API.
+    /// A finalized L1 deposit on the channel.
     Deposit(DepositInfo),
     /// A withdraw op on the channel.
     Withdraw(WithdrawInfo),
@@ -694,9 +644,6 @@ pub enum FinalizedOp {
     /// `parent_msg`/`this_msg` are config-lineage ids, not message-lineage
     /// ids.
     Config(ConfigInfo),
-    /// A channel transfer op on the channel: notes re-keyed/re-denominated
-    /// under channel authority.
-    ChannelTransfer(ChannelTransferInfo),
 }
 
 #[cfg(test)]
@@ -706,19 +653,17 @@ mod tests {
     use lb_core::mantle::{
         Op,
         channel::{SlotTimeframe, SlotTimeout},
-        ledger::{BoundedInputs, NoteId},
-        ops::channel::{
-            ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp,
-            withdraw::ChannelWithdrawOp,
-        },
+        ops::channel::{ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp},
         traits::Hashable as _,
         transactions::{Ops, TxList},
     };
-    use lb_groth16::Fr;
     use lb_key_management_system_service::keys::{Ed25519Key, Ed25519PublicKey};
 
     use super::{Error, PreparedChannelConfig};
-    use crate::{sequencer::tx_builder::sign_prepared, test_support::FORK_DIGEST};
+    use crate::{
+        sequencer::tx_builder::sign_prepared,
+        test_support::{FORK_DIGEST, withdraw_op},
+    };
 
     /// The signing payload the SDK derives for `ops`.
     fn payload_of(ops: &Ops) -> Vec<u8> {
@@ -733,7 +678,6 @@ mod tests {
             SlotTimeframe::from(15),
             SlotTimeout::from(3),
             NonZero::<u16>::MIN,
-            NonZero::new(2).unwrap(),
         )
         .unwrap()
     }
@@ -802,10 +746,7 @@ mod tests {
         let config = Op::ChannelConfig(config_op(accredited));
         // A preparer smuggling a withdraw in alongside the config: one
         // signature over the tx hash would authorize both.
-        let smuggled = Op::ChannelWithdraw(ChannelWithdrawOp {
-            channel_id: ChannelId::from([7; 32]),
-            inputs: BoundedInputs::from(NoteId::from(Fr::from(1u64))).into(),
-        });
+        let smuggled = Op::ChannelWithdraw(withdraw_op(ChannelId::from([7; 32]), 1));
         let tx = Ops::new(
             FORK_DIGEST,
             TxList::new_unchecked(vec![config.clone(), smuggled.clone()]),
