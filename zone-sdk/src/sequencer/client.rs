@@ -319,7 +319,9 @@ impl SequencerClient {
         rx
     }
 
-    /// Subscribe to persistence checkpoint changes.
+    /// Subscribe to persistence checkpoint changes. See
+    /// [`super::ZoneSequencer::subscribe_checkpoint`] for what not to use it
+    /// for.
     #[must_use]
     pub fn subscribe_checkpoint(&self) -> watch::Receiver<Option<SequencerCheckpoint>> {
         let mut rx = self.checkpoint_tx.subscribe();
