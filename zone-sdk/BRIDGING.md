@@ -17,13 +17,14 @@ The Zone SDK is the client library for *zone-side* code: sequencers observing de
 
 ## Creating a channel
 
-Channels are not deployed by a separate transaction; Channels are created just-in-time on the first operation that references a previously unseen [`ChannelId`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca). A `ChannelId` is a 32-byte identifier chosen by the creator. Whoever signs that first operation becomes the sole accredited key, and the channel starts with `configuration_threshold = 1` and no channel notes.
+A channel is created by its first [`ChannelConfig`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#f96261aa09df826a93d801db1e432a54) operation, which names its accredited keys and `configuration_threshold`. Its [`ChannelId`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#22b261aa09df8289a3f281de4aa8fdca) is a 32-byte identifier chosen by the creator. A config on a channel that does not exist yet needs no signature. Inscriptions on a channel that does not exist are invalid, so the SDK holds them until the channel appears.
 
 From the Zone SDK, the steps are:
 
 1. Pick a `ChannelId` and a sequencer `Ed25519Key`.
-2. Initialize a `ZoneSequencer`, drive it (see the SDK overview for the drive-loop pattern and the `Event::Ready` readiness contract), and publish the first inscription (e.g., a zone genesis block) via `sequencer.handle().publish(..)`. On the Blockchain, Channels are created automatically, naming this sequencer as the sole accredited key.
-3. (Optional) Reconfigure the channel with a [`ChannelConfig`](https://app.notion.com/p/nomos-tech/1-5-0-Mantle-33d261aa09df8051b0d0cd4d5ddade85?source=copy_link#f96261aa09df826a93d801db1e432a54) operation by calling `sequencer.handle().channel_config(..)`.
+2. Initialize a `ZoneSequencer`, drive it (see the SDK overview for the drive-loop pattern and the `Event::Ready` readiness contract), and create the channel via `sequencer.handle().channel_config(..)`, naming this sequencer's key with threshold 1.
+3. Publish the first inscription (e.g., a zone genesis block) via `sequencer.handle().publish(..)`. It waits until the config has landed.
+4. (Optional) Reconfigure the channel later with the same `channel_config(..)` call.
 
 ```rust
 use lb_zone_sdk::{
@@ -49,8 +50,11 @@ let funding = FundingConfig {
 };
 let mut sequencer = ZoneSequencer::init(channel_id, signing_key, node, funding, None);
 
-// Inside the drive task, once `Event::Ready` has fired:
-// publishing the first inscription creates the channel just-in-time.
+// Inside the drive task, once `Event::Ready` has fired: create the channel
+// with this sequencer as its only key, then publish. The inscription waits
+// for the config to land.
+let keys = VerifiedChannelKeys::new_unchecked(vec![signing_key.public_key()]);
+sequencer.handle().channel_config(keys, 0.into(), 0.into(), 1).await?;
 let (result, checkpoint) = sequencer.handle().publish(genesis_zone_block).await?;
 ```
 

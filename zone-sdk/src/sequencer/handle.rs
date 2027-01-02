@@ -120,7 +120,8 @@ where
         self.sequencer.do_submit_signed_tx(tx, msg_id)
     }
 
-    /// Update the channel's config.
+    /// Update the channel's config, or create the channel: a config on a
+    /// channel that does not exist yet creates it and needs no signature.
     ///
     /// For an existing channel the sequencer's signing key must be on the
     /// channel's current accredited list (at any position) and the channel's

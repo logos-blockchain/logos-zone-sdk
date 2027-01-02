@@ -393,10 +393,9 @@ where
         let current_slot = slot_clock.current_slot();
 
         let Some(channel) = &self.channel_state else {
-            // A missing channel is the normal pre-genesis-inscription state.
-            // Network/query failures are surfaced before this point, so this
-            // still only publishes when the absence is known.
-            return true;
+            // Only a channel config creates the channel; inscriptions wait
+            // for it to exist.
+            return false;
         };
 
         let Some(own_idx) = self.own_key_index else {

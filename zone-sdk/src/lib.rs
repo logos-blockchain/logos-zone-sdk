@@ -113,7 +113,9 @@ pub mod node_types {
             channel::{ChannelData, ChannelState},
             ledger::verification_mode::StandardMode,
             notes::{InputNullifiers, OutputCommitments},
-            ops::channel::{ChannelId, MsgId, deposit::Metadata, inscribe::Inscription},
+            ops::channel::{
+                ChannelId, MsgId, VerifiedChannelKeys, deposit::Metadata, inscribe::Inscription,
+            },
             transactions::states::Unverified,
         },
     };

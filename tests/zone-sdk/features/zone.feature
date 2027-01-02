@@ -14,7 +14,11 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data           |
       | MSG_1 | Hello, Zone!   |
       | MSG_2 | Second message |
@@ -47,7 +51,11 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data      |
       | MSG_1 | Message 1 |
       | MSG_2 | Message 2 |
@@ -81,7 +89,11 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data  |
       | MSG_1 | msg-1 |
       | MSG_2 | msg-2 |
@@ -122,6 +134,10 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
     # Take the node down: the sequencer enters its reconnect loop, but its
     # in-process SequencerClient stays alive. With funding configured,
     # publishing needs the node's wallet, so publishes are rejected while
@@ -162,7 +178,11 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data |
       | MSG_1 | a1   |
       | MSG_2 | a2   |
@@ -225,6 +245,10 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 200 notes of 3000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
     When I stop zone sequencer "SEQ_A"
     And each listed zone sequencer publishes 20 generated zone messages concurrently with republish policy:
       | sequencer | data_prefix |
@@ -582,7 +606,11 @@ Feature: Zone SDK
     And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data                |
       | MSG_1 | initial inscription |
     Then all zone messages are safe in 120 seconds
@@ -665,7 +693,11 @@ Feature: Zone SDK
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
       | SEQ_A | true    | default              | true                      |
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data                      |
       | MSG_1 | inscription before re-key |
     And sequencer "SEQ_A" submits zone config transaction:

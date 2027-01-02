@@ -20,7 +20,7 @@ Feature: Logos SQL settlement benchmark
       | alias |
       | SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 250 notes of 10000000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 250 notes of 10000000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     # Storage gas can double from its genesis price while funded writes wait.
     # Budget for that increase; this benchmark measures throughput, not fee bidding.

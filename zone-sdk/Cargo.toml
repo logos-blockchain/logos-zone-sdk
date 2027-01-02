@@ -41,4 +41,3 @@ tracing                          = { workspace = true }
 
 [dev-dependencies]
 lb-core    = { features = ["test-utils"], workspace = true }
-num-bigint = { workspace = true }
