@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use lb_common_http_client::{ProcessedBlockEvent, Slot};
 use lb_core::mantle::{
-    channel::ChannelState,
+    channel::ChannelData,
     ops::channel::{ChannelId, MsgId},
     transactions::hash::TxHash,
 };
@@ -216,7 +216,7 @@ where
         checkpoint
     }
 
-    fn install_channel_state(&mut self, channel: Option<ChannelState>) {
+    fn install_channel_state(&mut self, channel: Option<ChannelData>) {
         self.own_key_index = channel
             .as_ref()
             .and_then(|channel| self.own_key_index_for(channel));
@@ -375,7 +375,7 @@ where
         }
     }
 
-    fn own_key_index_for(&self, channel: &ChannelState) -> Option<u16> {
+    fn own_key_index_for(&self, channel: &ChannelData) -> Option<u16> {
         channel
             .accredited_keys
             .iter()
@@ -393,10 +393,9 @@ where
         let current_slot = slot_clock.current_slot();
 
         let Some(channel) = &self.channel_state else {
-            // A missing channel is the normal pre-genesis-inscription state.
-            // Network/query failures are surfaced before this point, so this
-            // still only publishes when the absence is known.
-            return true;
+            // Only a channel config creates the channel; inscriptions wait
+            // for it to exist.
+            return false;
         };
 
         let Some(own_idx) = self.own_key_index else {
@@ -410,7 +409,7 @@ where
 
     fn has_enough_turn_time_left(
         &self,
-        channel: &ChannelState,
+        channel: &ChannelData,
         current_slot: Slot,
         turn_start_slot: Slot,
     ) -> bool {
@@ -421,7 +420,7 @@ where
     /// First slot of the turn starting at `turn_start_slot` with fewer than
     /// `min_slots_remaining_in_turn` slots left; `None` when the margin is
     /// off or the turn is unbounded.
-    fn turn_gate_closes_at(&self, channel: &ChannelState, turn_start_slot: Slot) -> Option<Slot> {
+    fn turn_gate_closes_at(&self, channel: &ChannelData, turn_start_slot: Slot) -> Option<Slot> {
         let min_remaining = self.config.min_slots_remaining_in_turn;
         let posting_timeframe = u64::from(u32::from(channel.posting_timeframe.clone()));
         if min_remaining == 0 || posting_timeframe == 0 {
@@ -725,15 +724,17 @@ where
     }
 }
 
+/// The channel's data, which both kinds of channel carry.
 async fn fetch_channel_state<Node>(
     node: &Node,
     channel_id: ChannelId,
-) -> Result<Option<ChannelState>, Error>
+) -> Result<Option<ChannelData>, Error>
 where
     Node: adapter::Node + Sync,
 {
     node.channel_state(channel_id)
         .await
+        .map(|state| state.map(|state| state.data().clone()))
         .map_err(|err| Error::Network(err.to_string()))
 }
 

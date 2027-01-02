@@ -13,7 +13,7 @@ from the pinned node revision with the `testing` feature:
 
 ```sh
 rev="$(sed -nE 's/^lb-core += \{.*rev = "([0-9a-f]{40})".*$/\1/p' Cargo.toml)"
-cargo install --locked --git https://github.com/logos-blockchain/logos-blockchain.git --rev "$rev" --features testing --root target/node logos-blockchain-node
+cargo install --locked --git https://github.com/logos-blockchain/logos-blockchain.git --rev "$rev" --root target/node logos-blockchain-node
 export LOGOS_BLOCKCHAIN_NODE_BIN="$PWD/target/node/bin/logos-blockchain-node"
 ```
 

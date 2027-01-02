@@ -2,10 +2,11 @@
 
 use std::{num::NonZeroU16, thread, time::Duration};
 
+use lb_key_management_system_service::keys::Ed25519PublicKey;
 use lb_zone_sdk::{
     adapter::NodeHttpClient,
-    node_types::{ChannelId, Inscription},
-    sequencer::{Event, SequencerCheckpoint, ZoneSequencer, channel_inscriptions},
+    node_types::{ChannelId, Inscription, VerifiedChannelKeys},
+    sequencer::{ChannelUpdateTx, Event, SequencerCheckpoint, ZoneSequencer, channel_inscriptions},
 };
 use tokio::{
     runtime::Builder,
@@ -67,10 +68,10 @@ pub fn spawn(
     db: Databases,
     channel_id: ChannelId,
     restored_checkpoint: Option<SequencerCheckpoint>,
-    read_only: bool,
+    writer: Option<Ed25519PublicKey>,
     max_batch_transactions: NonZeroU16,
 ) -> Result<RuntimeHandle, Error> {
-    if read_only {
+    if writer.is_none() {
         check_read_only_state(&db, restored_checkpoint.as_ref(), channel_id)?;
     }
 
@@ -80,7 +81,8 @@ pub fn spawn(
     let runtime = Runtime {
         db,
         channel_id,
-        read_only,
+        writer,
+        channel_requested: false,
         max_batch_transactions,
         command_rx,
         sequencer_ready: false,
@@ -213,7 +215,10 @@ enum PublishState {
 struct Runtime {
     db: Databases,
     channel_id: ChannelId,
-    read_only: bool,
+    /// The key publishing to the channel; `None` follows it read-only.
+    writer: Option<Ed25519PublicKey>,
+    /// The channel exists, or its creation was requested.
+    channel_requested: bool,
     max_batch_transactions: NonZeroU16,
     command_rx: mpsc::Receiver<Command>,
     sequencer_ready: bool,
@@ -460,7 +465,7 @@ impl Runtime {
     }
 
     fn ensure_ready_to_write(&self) -> Result<u32, Error> {
-        if self.read_only {
+        if self.writer.is_none() {
             return Err(Error::ReadOnly);
         }
 
@@ -600,7 +605,7 @@ impl Runtime {
     }
 
     const fn can_publish(&self) -> bool {
-        !self.read_only && self.sequencer_ready && !self.ready_checkpoint_pending
+        self.writer.is_some() && self.sequencer_ready && !self.ready_checkpoint_pending
     }
 
     async fn advance_publish(
@@ -617,6 +622,7 @@ impl Runtime {
         // is in now.
         let max_inscription_size = sequencer.max_inscription_size().await?;
         self.max_inscription_size = Some(max_inscription_size);
+        self.ensure_channel(sequencer).await?;
 
         let Some(pending) = Publication::prepare(
             self.db.pending_writes()?,
@@ -646,6 +652,40 @@ impl Runtime {
         };
 
         self.persist_publish_checkpoint()
+    }
+
+    /// Only a channel config creates a channel: the writer creates the one it
+    /// publishes to with its own key, unless a config is already in flight.
+    async fn ensure_channel(
+        &mut self,
+        sequencer: &mut ZoneSequencer<NodeHttpClient>,
+    ) -> Result<(), Error> {
+        let Some(writer) = self.writer.filter(|_| !self.channel_requested) else {
+            return Ok(());
+        };
+        let exists = sequencer
+            .subscribe_channel_view()
+            .borrow()
+            .channel
+            .is_some();
+        let config_in_flight = sequencer.channel_history().is_some_and(|history| {
+            history
+                .iter()
+                .any(|tx| matches!(tx, ChannelUpdateTx::Config(_)))
+        });
+        if !exists && !config_in_flight {
+            sequencer
+                .handle()
+                .channel_config(
+                    VerifiedChannelKeys::new_unchecked(vec![writer]),
+                    0.into(),
+                    0.into(),
+                    1,
+                )
+                .await?;
+        }
+        self.channel_requested = true;
+        Ok(())
     }
 
     fn persist_publish_checkpoint(&mut self) -> Result<(), Error> {
@@ -751,7 +791,11 @@ mod tests {
 
     use lb_core::{
         era::ForkDigest,
-        mantle::{Op, SignedOps, ops::channel::inscribe::InscriptionOp, transactions::Ops},
+        mantle::{
+            Op, SignedOps,
+            ops::channel::inscribe::{InscriptionOp, MiniBlocks},
+            transactions::Ops,
+        },
     };
     use lb_key_management_system_service::keys::{Ed25519Key, UnverifiedEd25519PublicKey};
     use lb_zone_sdk::{
@@ -810,6 +854,7 @@ mod tests {
                 inscription: Inscription::new_unchecked(payload),
                 parent: MsgId::root(),
                 signer: UnverifiedEd25519PublicKey::from_bytes(&[0; 32]).unwrap(),
+                mini_blocks: MiniBlocks::default(),
             })],
         ));
         let inscription = channel_inscriptions(&tx, channel_id).remove(0);
@@ -818,7 +863,6 @@ mod tests {
             pending_txs: vec![(inscription.tx_hash, tx)],
             lib: HeaderId::from([2; 32]),
             lib_slot: Slot::from(1),
-            channel_notes: Vec::new(),
             finalized_config: MsgId::root(),
             funding: Vec::new(),
         };
@@ -1094,7 +1138,7 @@ mod tests {
             runtime.db,
             runtime.channel_id,
             None,
-            false,
+            runtime.writer,
             PublicationConfig::default().max_transactions,
         )
         .unwrap();
@@ -1112,7 +1156,7 @@ mod tests {
             runtime.db,
             runtime.channel_id,
             None,
-            false,
+            runtime.writer,
             PublicationConfig::default().max_transactions,
         )
         .unwrap();
@@ -1140,7 +1184,7 @@ mod tests {
         let (_writer_dir, mut writer, _) = runtime();
         let inscription = published_local_write(&mut writer, 2);
         let (_reader_dir, mut reader, _) = runtime();
-        reader.read_only = true;
+        reader.writer = None;
         reader.sequencer_ready = true;
 
         reader.handle_event(adopt_event(inscription.clone()), &sequencer());
@@ -1600,7 +1644,8 @@ mod tests {
         let runtime = Runtime {
             db,
             channel_id,
-            read_only: false,
+            writer: Some(Ed25519Key::from_bytes(&[7; 32]).public_key()),
+            channel_requested: false,
             max_batch_transactions: PublicationConfig::default().max_transactions,
             command_rx,
             sequencer_ready: false,
@@ -1650,7 +1695,6 @@ mod tests {
                 pending_txs: Vec::new(),
                 lib: HeaderId::from([1; 32]),
                 lib_slot: Slot::from(1),
-                channel_notes: Vec::new(),
                 finalized_config: MsgId::root(),
                 funding: Vec::new(),
             },

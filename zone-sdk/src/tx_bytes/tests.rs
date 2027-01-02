@@ -18,7 +18,7 @@ const FIXTURE_BYTES: &str = "\
     05000000\
     68656c6c6f\
     bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\
-    3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
+    3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290000";
 
 fn fixture() -> Ops {
     Ops::new(

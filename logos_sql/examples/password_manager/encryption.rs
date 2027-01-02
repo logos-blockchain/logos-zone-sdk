@@ -3,10 +3,10 @@
 use std::{fs::File, io::Read as _, path::Path};
 
 use chacha20poly1305::{
-    XChaCha20Poly1305,
-    aead::{Aead as _, AeadCore as _, KeyInit as _, Payload},
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead as _, KeyInit as _, Payload},
 };
-use rand::rngs::OsRng;
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 use zeroize::Zeroizing;
 
 use crate::{AppError, AppResult};
@@ -39,7 +39,9 @@ impl Encryption {
     }
 
     pub fn encrypt(&self, label: &str, field: &str, value: &str) -> AppResult<Vec<u8>> {
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let mut nonce = [0u8; NONCE_BYTES];
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
+        let nonce = XNonce::from(nonce);
 
         let context = self.context(label, field);
         let encrypted = self

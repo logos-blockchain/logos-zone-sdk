@@ -15,7 +15,7 @@ use lb_testing_framework::NodeHttpClient;
 use lb_zone_sdk::node_types::ChannelId;
 use logos_blockchain_tests::cucumber::error::StepError;
 use logos_sql::{Error as SqlError, LogosSql, TransactionBuilder};
-use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
+use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use rusqlite::Connection;
 use tokio::{
     sync::watch,
@@ -329,7 +329,7 @@ fn verify_rows(connection: &Connection, expected: u64, payload_bytes: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use rusqlite::{Connection, params};
 
     use super::{WORKLOAD_SEED, verify_rows};

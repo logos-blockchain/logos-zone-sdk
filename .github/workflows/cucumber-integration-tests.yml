@@ -66,7 +66,6 @@ jobs:
           fi
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
-      # `--features testing` matches the node harness's own node build.
       - name: Build the node binary at the pinned revision
         env:
           CARGO_INCREMENTAL: 0  # Disable incremental compilation
@@ -74,7 +73,6 @@ jobs:
           cargo install --locked
           --git https://github.com/logos-blockchain/logos-blockchain.git
           --rev "${{ steps.node.outputs.rev }}"
-          --features testing
           --target-dir target/node-target
           --root target/node
           logos-blockchain-node

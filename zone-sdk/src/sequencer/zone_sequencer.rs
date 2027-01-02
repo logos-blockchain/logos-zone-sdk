@@ -12,11 +12,11 @@ use lb_core::{
     header::HeaderId,
     mantle::{
         OpRef, SignedOps,
-        channel::{ChannelState, SlotTimeframe, SlotTimeout},
+        channel::{ChannelData, SlotTimeframe, SlotTimeout},
         ledger::verification_mode::StandardMode,
         ops::channel::{
             ChannelId, MsgId, VerifiedChannelKeys,
-            inscribe::{Inscription, InscriptionOp},
+            inscribe::{Inscription, InscriptionOp, MiniBlocks},
         },
         traits::Hashable as _,
         transactions::{Ops, hash::TxHash, states::Unverified},
@@ -42,9 +42,9 @@ use super::{
         stale_parent_reason, validate_multi_sig,
     },
     types::{
-        ChannelUpdateTx, ChannelWalletView, Error, Event, FundingConfig, InscriptionInfo,
-        PreparedChannelConfig, PublishResult, SequencerChannelView, SequencerCheckpoint,
-        SequencerConfig, TurnNotification,
+        ChannelUpdateTx, Error, Event, FundingConfig, InscriptionInfo, PreparedChannelConfig,
+        PublishResult, SequencerChannelView, SequencerCheckpoint, SequencerConfig,
+        TurnNotification,
     },
 };
 use crate::{adapter, adapter::BoxStream};
@@ -72,7 +72,7 @@ pub struct ZoneSequencer<Node> {
     pub(super) slot_clock: Option<SlotClock>,
     /// The limits of the era the chain is in, fetched as the era changes.
     pub(super) limits: Option<EraLimits>,
-    pub(super) channel_state: Option<ChannelState>,
+    pub(super) channel_state: Option<ChannelData>,
     pub(super) own_key_index: Option<u16>,
 
     // Block stream
@@ -177,7 +177,6 @@ pub(super) enum ActorRequest {
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
         response_tx: oneshot::Sender<Result<PublishResponse, Error>>,
     },
     PrepareChannelConfig {
@@ -185,7 +184,6 @@ pub(super) enum ActorRequest {
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
         response_tx: oneshot::Sender<Result<PreparedChannelConfig, Error>>,
     },
     SubmitChannelConfig {
@@ -207,9 +205,6 @@ pub(super) enum ActorRequest {
     SignTx {
         tx: Ops,
         response_tx: oneshot::Sender<Result<Ed25519Signature, Error>>,
-    },
-    ChannelWallet {
-        response_tx: oneshot::Sender<ChannelWalletView>,
     },
 }
 
@@ -259,7 +254,6 @@ where
                 pending_txs,
                 lib,
                 lib_slot,
-                channel_notes,
                 finalized_config,
                 funding,
             } = cp;
@@ -267,7 +261,6 @@ where
                 restored_pending_channel_tip(&pending_txs, channel_id).unwrap_or(last_msg_id);
             let mut tx_state = TxState::new(lib, finalized_msg);
             tx_state.set_finalized_config(finalized_config);
-            tx_state.restore_channel_notes(channel_notes);
             for (hash, tx) in pending_txs {
                 if let Err(taken) = track_pending_tx(&mut tx_state, tx, channel_id) {
                     warn!(target: TARGET, "Dropping checkpointed tx {hash:?}: {taken}");
@@ -426,17 +419,6 @@ where
 
         let tip = self.current_tip?;
         Some(self.state.as_ref()?.channel_view_txs(tip, &HashSet::new()))
-    }
-
-    /// The channel's note set as tracked from block data: finalized base
-    /// plus the unfinalized notes on the currently tracked branch. Empty
-    /// until the first block is processed.
-    #[must_use]
-    pub fn channel_wallet(&self) -> ChannelWalletView {
-        self.state
-            .as_ref()
-            .map(|s| s.channel_wallet_view(self.current_tip))
-            .unwrap_or_default()
     }
 
     /// Subscribe to readiness. Returns a [`watch::Receiver<bool>`] that
@@ -616,7 +598,6 @@ where
                 posting_timeframe,
                 posting_timeout,
                 configuration_threshold,
-                transfer_threshold,
                 response_tx,
             } => {
                 drop(
@@ -626,7 +607,6 @@ where
                             posting_timeframe,
                             posting_timeout,
                             configuration_threshold,
-                            transfer_threshold,
                         )
                         .await,
                     ),
@@ -637,7 +617,6 @@ where
                 posting_timeframe,
                 posting_timeout,
                 configuration_threshold,
-                transfer_threshold,
                 response_tx,
             } => {
                 drop(
@@ -647,7 +626,6 @@ where
                             posting_timeframe,
                             posting_timeout,
                             configuration_threshold,
-                            transfer_threshold,
                         )
                         .await,
                     ),
@@ -666,9 +644,6 @@ where
                 response_tx,
             } => {
                 drop(response_tx.send(self.do_submit_signed_tx(tx, msg_id)));
-            }
-            ActorRequest::ChannelWallet { response_tx } => {
-                drop(response_tx.send(self.channel_wallet()));
             }
             ActorRequest::PrepareTx {
                 ops,
@@ -776,6 +751,7 @@ where
             inscription: data.clone(),
             parent,
             signer,
+            mini_blocks: MiniBlocks::default(),
         };
         self.ensure_fits_ops([OpRef::ChannelInscribe(&inscribe_op)])?;
         let (signed_tx, new_msg_id, pre_fund) = create_inscribe_tx(
@@ -828,7 +804,6 @@ where
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<(PublishReceipt, SignedOps<Unverified, StandardMode>), Error> {
         self.ensure_ready()?;
         self.ensure_fundable()?;
@@ -887,7 +862,6 @@ where
             posting_timeframe,
             posting_timeout,
             configuration_threshold,
-            transfer_threshold,
         )
         .await?;
         let tx_hash = signed_tx.hash();
@@ -951,7 +925,6 @@ where
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<PreparedChannelConfig, Error> {
         self.ensure_ready()?;
         self.ensure_fundable()?;
@@ -978,7 +951,6 @@ where
             posting_timeframe,
             posting_timeout,
             configuration_threshold,
-            transfer_threshold,
         )
         .await?;
 
@@ -1260,7 +1232,6 @@ pub(super) fn build_checkpoint(
             .collect(),
         lib: state.lib(),
         lib_slot,
-        channel_notes: state.channel_notes_base(),
         finalized_config: state.finalized_config(),
         funding: state.funding_records(),
     }

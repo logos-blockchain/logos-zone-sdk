@@ -11,10 +11,14 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data           |
       | MSG_1 | Hello, Zone!   |
       | MSG_2 | Second message |
@@ -44,10 +48,14 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data      |
       | MSG_1 | Message 1 |
       | MSG_2 | Message 2 |
@@ -78,10 +86,14 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data  |
       | MSG_1 | msg-1 |
       | MSG_2 | msg-2 |
@@ -119,9 +131,13 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
     # Take the node down: the sequencer enters its reconnect loop, but its
     # in-process SequencerClient stays alive. With funding configured,
     # publishing needs the node's wallet, so publishes are rejected while
@@ -159,10 +175,14 @@ Feature: Zone SDK
       | alias |
       | SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data |
       | MSG_1 | a1   |
       | MSG_2 | a2   |
@@ -222,9 +242,13 @@ Feature: Zone SDK
       | SEQ_B |
       | SEQ_C |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 200 notes of 3000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 200 notes of 3000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
     When I stop zone sequencer "SEQ_A"
     And each listed zone sequencer publishes 20 generated zone messages concurrently with republish policy:
       | sequencer | data_prefix |
@@ -245,7 +269,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
     And sequencer "SEQ_A" submits zone config transaction:
@@ -278,7 +302,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
@@ -332,7 +356,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
@@ -391,7 +415,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
@@ -439,7 +463,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
     And sequencer "SEQ_A" submits zone config transaction:
@@ -467,7 +491,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers          |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B, SEQ_C |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
@@ -520,7 +544,7 @@ Feature: Zone SDK
       | bob     | 10      |
       | charlie | 10      |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
     And sequencer "SEQ_A" submits zone config transaction:
@@ -553,7 +577,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers          |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B, SEQ_C |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 200 notes of 3000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 200 notes of 3000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
     And sequencer "SEQ_A" submits zone config transaction:
@@ -569,43 +593,6 @@ Feature: Zone SDK
     Then the zone indexer returns 30 copies of zone message "shared-message" in 600 seconds
     Then the channel view contract holds for all zone sequencers
 
-  @zone_ci
-  # [zone-sdk channel wallet] a multi-input deposit's recreated notes surface in
-  # the sequencer's channel wallet with their exact per-note values, move to the
-  # finalized layer with LIB, and survive checkpoint restore and a fresh restart.
-  Scenario: Channel wallet tracks deposited notes with exact per-note values through finalization
-    Given the genesis block has the following wallet resources:
-      | account_index | token_count | token_amount |
-      | 1             | 3           | 100000       |
-    And I have a cluster with capacity of 1 nodes
-    And I start nodes with wallet and sequencer resources:
-      | node_name | account_index | wallet_name | connected_to | sequencers |
-      | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
-    When node "NODE_1" is at height 2 in 300 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
-    And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
-    And I do a coin split for "WALLET_1A" of 1 UTXOs valued at 1 LGO tokens each
-    And I do a coin split for "WALLET_1A" of 1 UTXOs valued at 2 LGO tokens each
-    And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
-      | alias | data                |
-      | MSG_1 | initial inscription |
-    Then all zone messages are safe in 120 seconds
-    When I submit zone deposit transaction "DEPOSIT_1" into channel of "SEQ_A" consuming notes valued "1,2" with metadata "Mint 1 and 2 into the channel"
-    Then zone transaction "DEPOSIT_1" is included in 120 seconds
-    And the channel wallet of "SEQ_A" contains a note of value 1 in 120 seconds
-    And the channel wallet of "SEQ_A" contains a note of value 2 in 120 seconds
-    And zone transaction "DEPOSIT_1" is finalized in 120 seconds
-    And the channel wallet of "SEQ_A" contains a finalized note of value 1 in 120 seconds
-    And the channel wallet of "SEQ_A" contains a finalized note of value 2 in 120 seconds
-    And the channel wallet of "SEQ_A" has exactly 2 finalized and 0 unfinalized notes in 120 seconds
-    When I save current checkpoint of sequencer "SEQ_A" as "WALLET_CHECKPOINT"
-    And I restart zone sequencer "SEQ_A" from checkpoint "WALLET_CHECKPOINT"
-    Then the channel wallet of "SEQ_A" has exactly 2 finalized and 0 unfinalized notes in 120 seconds
-    When I restart zone sequencer "SEQ_A" fresh
-    Then the channel wallet of "SEQ_A" has exactly 2 finalized and 0 unfinalized notes in 120 seconds
-    Then the channel view contract holds for all zone sequencers
-
   # [tests/src/tests/zone_sdk/e2e.rs] test_subscribe_to_finalized_deposit
   Scenario: Finalized deposits are returned by the zone indexer
     Given the genesis block has the following wallet resources:
@@ -616,11 +603,14 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
     When node "NODE_1" is at height 2 in 300 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
-    And I do a coin split for "WALLET_1A" of 3 UTXOs valued at 1 LGO tokens each
     And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data                |
       | MSG_1 | initial inscription |
     Then all zone messages are safe in 120 seconds
@@ -630,33 +620,36 @@ Feature: Zone SDK
     And the zone indexer returns finalized deposit "DEPOSIT_1" in 120 seconds
     Then the channel view contract holds for all zone sequencers
 
-  @zone_ci
+  # TODO(private-utxo): the deposit and its proof are built by the node wallet,
+  # which cannot append the sequencer's inscription to the same tx. Re-enable
+  # once the node prepares a deposit together with an inscription.
+  # @zone_ci
   # [tests/src/tests/zone_sdk/e2e.rs] test_atomic_deposit_inscription
-  Scenario: Atomic deposit and inscription are finalized together
-    Given the genesis block has the following wallet resources:
-      | account_index | token_count | token_amount |
-      | 1             | 3           | 100000       |
-    And I have a cluster with capacity of 1 nodes
-    And I start nodes with wallet and sequencer resources:
-      | node_name | account_index | wallet_name | connected_to | sequencers |
-      | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
-    When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
-    And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
-    And I start zone sequencer "SEQ_A" with indexer
-    And sequencer "SEQ_A" publishes the following zone messages:
-      | alias | data                |
-      | MSG_1 | initial inscription |
-    Then all zone messages are finalized in 120 seconds
-    When sequencer "SEQ_A" submits atomic zone deposit transaction "ATOMIC_1" with inscription "MSG_2" of 1 with metadata "Mint 1 to Alice in Zone"
-    Then zone transaction "ATOMIC_1" is included in 120 seconds
-    And zone transaction "ATOMIC_1" is finalized in 120 seconds
-    And the zone indexer returns finalized deposit "ATOMIC_1" in 120 seconds
-    And the zone indexer returns messages in this order:
-      | alias |
-      | MSG_1 |
-      | MSG_2 |
-    Then the channel view contract holds for all zone sequencers
+  # Scenario: Atomic deposit and inscription are finalized together
+  #   Given the genesis block has the following wallet resources:
+  #     | account_index | token_count | token_amount |
+  #     | 1             | 3           | 100000       |
+  #   And I have a cluster with capacity of 1 nodes
+  #   And I start nodes with wallet and sequencer resources:
+  #     | node_name | account_index | wallet_name | connected_to | sequencers |
+  #     | NODE_1    | 1             | WALLET_1A   |              | SEQ_A      |
+  #   When node "NODE_1" is at height 1 in 120 seconds
+  #   And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+  #   And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
+  #   And I start zone sequencer "SEQ_A" with indexer
+  #   And sequencer "SEQ_A" publishes the following zone messages:
+  #     | alias | data                |
+  #     | MSG_1 | initial inscription |
+  #   Then all zone messages are finalized in 120 seconds
+  #   When sequencer "SEQ_A" submits atomic zone deposit transaction "ATOMIC_1" with inscription "MSG_2" of 1 with metadata "Mint 1 to Alice in Zone"
+  #   Then zone transaction "ATOMIC_1" is included in 120 seconds
+  #   And zone transaction "ATOMIC_1" is finalized in 120 seconds
+  #   And the zone indexer returns finalized deposit "ATOMIC_1" in 120 seconds
+  #   And the zone indexer returns messages in this order:
+  #     | alias |
+  #     | MSG_1 |
+  #     | MSG_2 |
+  #   Then the channel view contract holds for all zone sequencers
 
   @zone_ci
   Scenario: Concurrent custom multi-inscription transactions recover from conflicts
@@ -668,7 +661,7 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 200 notes of 3000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 200 notes of 3000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencer "SEQ_A" with indexer
     And sequencer "SEQ_A" submits zone config transaction:
@@ -695,12 +688,16 @@ Feature: Zone SDK
       | node_name | account_index | wallet_name | connected_to | sequencers   |
       | NODE_1    | 1             | WALLET_1A   |              | SEQ_A, SEQ_B |
     When node "NODE_1" is at height 1 in 120 seconds
-    And wallet "WALLET_1A" sends 30 notes of 1000 LGO to node "NODE_1" funding wallet as "FUNDING_TOPUP"
+    And wallet "WALLET_1A" sends 30 notes of 1000 LOGOS to node "NODE_1" funding wallet as "FUNDING_TOPUP"
     And transaction "FUNDING_TOPUP" is included on node "NODE_1" in 180 seconds
     And I start zone sequencers:
       | alias | indexer | pending_submit_depth | passive_republish_orphans |
       | SEQ_A | true    | default              | true                      |
-    And sequencer "SEQ_A" publishes the following zone messages:
+    When sequencer "SEQ_A" submits zone config transaction:
+      | config_name    | posting_timeframe | posting_timeout | authorized_sequencers |
+      | CHANNEL_CREATE | 0                 | 0               | SEQ_A                 |
+    Then zone transaction "CHANNEL_CREATE" is included in 180 seconds
+    When sequencer "SEQ_A" publishes the following zone messages:
       | alias | data                      |
       | MSG_1 | inscription before re-key |
     And sequencer "SEQ_A" submits zone config transaction:
@@ -743,9 +740,9 @@ Feature: Zone SDK
     # Starve the funding wallet to two distinct notes so the reused note is
     # deterministic (largest-first selection picks 9000 for both publishes)
     And I drain all node "NODE_1" wallets into "WALLET_1A"
-    And wallet "WALLET_1A" has 14000 or more LGO in 240 seconds
-    And wallet "WALLET_1A" sends 1 notes of 9000 LGO to node "NODE_1" funding wallet as "TOPUP_A"
-    And wallet "WALLET_1A" sends 1 notes of 8000 LGO to node "NODE_1" funding wallet as "TOPUP_B"
+    And wallet "WALLET_1A" has 14000 or more LOGOS in 240 seconds
+    And wallet "WALLET_1A" sends 1 notes of 9000 LOGOS to node "NODE_1" funding wallet as "TOPUP_A"
+    And wallet "WALLET_1A" sends 1 notes of 8000 LOGOS to node "NODE_1" funding wallet as "TOPUP_B"
     And transaction "TOPUP_A" is included on node "NODE_1" in 240 seconds
     And transaction "TOPUP_B" is included on node "NODE_1" in 240 seconds
     And I start zone sequencer "SEQ_A" with indexer

@@ -12,7 +12,7 @@ use lb_zone_sdk::{
     node_types::ChannelId,
     sequencer::{FundingConfig, ZoneSequencer},
 };
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::Url;
 use rusqlite::Connection;
 
@@ -39,6 +39,7 @@ pub struct LogosSqlConfig {
 }
 
 /// Credentials and publication preferences for publishing to the channel.
+/// A writer creates the channel with its own key if it does not exist.
 pub struct WriterConfig {
     /// Key used to sign published inscriptions.
     pub signing_key: Ed25519Key,
@@ -118,13 +119,16 @@ impl LogosSql {
 
         let node = NodeHttpClient::new(CommonHttpClient::new(None), config.node_url);
 
-        let read_only = config.writer.is_none();
+        let writer_key = config
+            .writer
+            .as_ref()
+            .map(|writer| writer.signing_key.public_key());
         let writer = config.writer.unwrap_or_else(|| {
             // ZoneSDK's observer setup still requires a key and funding config.
             // Use a fresh key and inert funding; the runtime blocks publication.
             WriterConfig {
                 publication,
-                signing_key: Ed25519Key::generate(&mut OsRng),
+                signing_key: Ed25519Key::generate(&mut UnwrapErr(SysRng)),
                 funding: FundingConfig {
                     funding_pk: ZkPublicKey::zero(),
                     max_tx_fee: 0u64.into(),
@@ -146,7 +150,7 @@ impl LogosSql {
             db,
             config.channel_id,
             checkpoint,
-            read_only,
+            writer_key,
             publication.max_transactions,
         )?;
 

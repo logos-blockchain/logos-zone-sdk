@@ -1,7 +1,7 @@
 //! Configurable [`adapter::Node`] mock and shared builders for unit tests.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     num::NonZero,
     sync::{
         Arc, Mutex,
@@ -12,27 +12,27 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use lb_common_http_client::{
-    ApiBlock, ApiHeader, BlockInfo, ChainServiceInfo, CryptarchiaInfo, EraTiming, Events, PhaseTag,
+    ApiBlock, ApiHeader, BlockInfo, ChainServiceInfo, CryptarchiaInfo, EraTiming, PhaseTag,
     ProcessedBlockEvent, Slot, State, TimeInfo,
 };
 use lb_core::{
-    era::ForkDigest,
-    events::{DepositNote, Event as ChainEvent, TxEvent, TxEventPayload},
+    era::{ForkDigest, ForkFingerprint},
     header::{ContentId, HeaderId},
     mantle::{
-        Op, SignedOps, Value,
-        channel::ChannelState,
+        Op, SignedOps,
+        channel::{ChannelData, ChannelState},
         gas::GasCost,
         ledger::verification_mode::StandardMode,
+        notes::{NoteNullifier, OutputCommitments},
         ops::{
-            OpId as _,
             channel::{
                 ChannelId, MsgId, UnverifiedChannelKeys,
-                deposit::DepositOp,
-                inscribe::{Inscription, InscriptionOp},
+                deposit::{DepositOp, Metadata},
+                inscribe::{Inscription, InscriptionOp, MiniBlocks},
+                withdraw::ChannelWithdrawOp,
             },
+            transfer::TransferOp,
         },
-        traits::Hashable as _,
         transactions::{Ops, TxList, states::Unverified},
     },
     proofs::leader_proof::Groth16LeaderProof,
@@ -79,8 +79,8 @@ pub fn scripts(scripts: Vec<StreamScript>) -> Arc<Mutex<VecDeque<StreamScript>>>
 /// [`MockNode::default`], overriding only what the scenario needs.
 #[derive(Clone)]
 pub struct MockNode {
-    /// Served by `channel_state()`.
-    pub channel_state: Option<ChannelState>,
+    /// Served by `channel_state()`, as the state of a plain channel.
+    pub channel_state: Option<ChannelData>,
     /// Optional gate for pausing `channel_state()` calls in cancellation tests.
     pub channel_state_gate: Option<watch::Receiver<bool>>,
     /// Optional notification sent whenever `channel_state()` is called.
@@ -112,8 +112,6 @@ pub struct MockNode {
     pub up: Option<watch::Receiver<bool>>,
     /// Receives every `post_transaction` tx.
     pub posted: Option<mpsc::Sender<SignedOps<Unverified, StandardMode>>>,
-    /// Served by `block_events()`, keyed by block id; absent ids yield `None`.
-    pub events: HashMap<HeaderId, Events>,
     /// Receives the priority-fee percentages from funding requests.
     pub funding_priority_fees: Option<mpsc::Sender<u64>>,
     /// Served by `time_info()`: a first era from `genesis_time`, with slots
@@ -134,7 +132,7 @@ pub fn unbounded_limits() -> LimitsResponseBody {
     LimitsResponseBody {
         slot: 0,
         max_transactions: u16::MAX,
-        max_transactions_size: u32::MAX,
+        max_transactions_size: usize::MAX,
         max_op_data_size: u32::MAX,
     }
 }
@@ -142,7 +140,7 @@ pub fn unbounded_limits() -> LimitsResponseBody {
 impl Default for MockNode {
     fn default() -> Self {
         Self {
-            channel_state: Some(single_key_channel_state()),
+            channel_state: Some(single_key_channel_data()),
             channel_state_gate: None,
             channel_state_calls: None,
             lib: header_id(0),
@@ -160,7 +158,6 @@ impl Default for MockNode {
             zone_messages: Vec::new(),
             up: None,
             posted: None,
-            events: HashMap::new(),
             funding_priority_fees: None,
             slot_duration: core::time::Duration::from_secs(1),
             slots_per_epoch: NonZero::new(1_000).unwrap(),
@@ -268,7 +265,7 @@ impl adapter::Node for MockNode {
             }
         }
 
-        Ok(self.channel_state.clone())
+        Ok(self.channel_state.clone().map(ChannelState::Channel))
     }
 
     async fn block_stream(
@@ -319,13 +316,6 @@ impl adapter::Node for MockNode {
             ));
         }
         Ok(self.blocks.iter().find(|b| b.header.id == id).cloned())
-    }
-
-    async fn block_events(
-        &self,
-        id: HeaderId,
-    ) -> Result<Option<Events>, lb_common_http_client::Error> {
-        Ok(self.events.get(&id).cloned())
     }
 
     async fn immutable_blocks(
@@ -422,10 +412,10 @@ pub fn funding_config() -> FundingConfig {
     }
 }
 
-/// Channel state with a single accredited key (the zero Ed25519 key) and all
-/// thresholds at 1.
-pub fn single_key_channel_state() -> ChannelState {
-    ChannelState {
+/// Channel data with a single accredited key (the zero Ed25519 key) and a
+/// configuration threshold of 1.
+pub fn single_key_channel_data() -> ChannelData {
+    ChannelData {
         accredited_keys: UnverifiedChannelKeys::from(
             Ed25519Key::from_bytes(&[0; 32])
                 .public_key()
@@ -440,7 +430,6 @@ pub fn single_key_channel_state() -> ChannelState {
         tip_sequencer_starting_slot: Slot::default(),
         posting_timeframe: 0u32.into(),
         posting_timeout: 0u32.into(),
-        transfer_threshold: 1,
     }
 }
 
@@ -461,6 +450,7 @@ pub fn api_block(
             id: header_id(id),
             parent_block: header_id(parent),
             slot: slot.into(),
+            schedule_fingerprint: ForkFingerprint::GENESIS,
             body_root: ContentId::from([0; 32]),
             proof_of_leadership: Groth16LeaderProof::genesis(),
         },
@@ -499,24 +489,41 @@ pub fn inscribe_op(channel_id: ChannelId, parent: MsgId, payload: &[u8]) -> Insc
         signer: Ed25519Key::from_bytes(&[0u8; 32])
             .public_key()
             .into_unverified(),
+        mini_blocks: MiniBlocks::default(),
     }
 }
 
-/// A `Deposit` block event matching `op` inside `tx`, recreating `notes`.
-pub fn deposit_event(
-    tx: &SignedOps<Unverified, StandardMode>,
-    op: &DepositOp,
-    amount: Value,
-    notes: Vec<DepositNote>,
-) -> Events {
-    Events::from(ChainEvent::Tx(TxEvent::new(
-        tx.hash(),
-        op.op_id(),
-        TxEventPayload::Deposit {
-            channel_id: op.channel_id,
-            amount,
-            metadata: op.metadata.clone(),
-            notes: notes.try_into().expect("bounded note count"),
-        },
-    )))
+/// A deposit to `channel_id` spending the note `seed` nullifies, with no
+/// outputs.
+pub fn deposit_op(channel_id: ChannelId, seed: u64, metadata: Metadata) -> DepositOp {
+    DepositOp {
+        channel_id,
+        inputs: [NoteNullifier(Fr::from(seed))].into(),
+        outputs: OutputCommitments::default(),
+        commitment_merkle_root: Fr::from(0u64),
+        excess_value: 0,
+        metadata,
+    }
+}
+
+/// A withdraw from `channel_id` spending the note `seed` nullifies, with no
+/// outputs.
+pub fn withdraw_op(channel_id: ChannelId, seed: u64) -> ChannelWithdrawOp {
+    ChannelWithdrawOp {
+        channel_id,
+        inputs: [NoteNullifier(Fr::from(seed))].into(),
+        outputs: OutputCommitments::default(),
+        commitment_merkle_root: Fr::from(0u64),
+    }
+}
+
+/// A fee transfer spending the note `seed` nullifies, as the node appends
+/// when it funds a tx.
+pub fn fee_transfer(seed: u64) -> TransferOp {
+    TransferOp::new(
+        [NoteNullifier(Fr::from(seed))].into(),
+        OutputCommitments::default(),
+        Fr::from(0u64),
+        0,
+    )
 }

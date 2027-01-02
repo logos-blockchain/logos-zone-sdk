@@ -1,5 +1,8 @@
 [workspace]
-members  = ["logos_sql", "module-backend", "tests/logos-sql", "tests/zone-sdk", "zone-sdk"]
+# TODO(private-utxo): `module-backend` and its `logos-blockchain-client`
+# workspace dependency return once that crate builds against the same node
+# revision as the workspace.
+members  = ["logos_sql", "tests/logos-sql", "tests/zone-sdk", "zone-sdk"]
 resolver = "2"
 
 [workspace.package]
@@ -21,24 +24,22 @@ cucumber                         = { default-features = false, version = "=0.23.
 flate2                           = { default-features = false, version = "1.1.9" }
 futures                          = { default-features = false, version = "0.3.32" }
 hex                              = { default-features = false, version = "0.4" }
-lb-binary-codec                  = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-binary-codec", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-common-http-client            = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-common-http-client", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-core                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-core", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-groth16                       = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-groth16", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-http-api-common               = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-http-api-common", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-key-management-system-service = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-key-management-system-service", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-log-targets                   = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-log-targets", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-testing-framework             = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "blockchain-test-logos", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-time                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-time", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
-lb-utils                         = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-utils", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
+lb-binary-codec                  = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-binary-codec", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-common-http-client            = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-common-http-client", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-core                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-core", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-groth16                       = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-groth16", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-http-api-common               = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-api-common", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-key-management-system-service = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-key-management-system-service", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-log-targets                   = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-log-targets", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-testing-framework             = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "blockchain-test-logos", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-time                          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-time", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
+lb-utils                         = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", package = "logos-blockchain-utils", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
 lb-zone-sdk                      = { default-features = false, package = "logos-blockchain-zone-sdk", path = "zone-sdk" }
 libsqlite3-sys                   = { default-features = false, version = "=0.39.1" }
-logos-blockchain-client          = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain-module.git", rev = "60a768f7f1ba27759a5e9161e7dd30d23b620a40" }
-logos-blockchain-tests           = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", rev = "445493b010c45601f4f38fb99e4b124f0668aa1c" }
+logos-blockchain-tests           = { default-features = false, git = "https://github.com/logos-blockchain/logos-blockchain.git", rev = "9f91348327be01319edeb397f30f19d32a108e26" }
 logos-blockchain-zone-tests      = { default-features = false, path = "tests/zone-sdk" }
 logos-sql                        = { default-features = false, path = "logos_sql" }
-num-bigint                       = { default-features = false, version = "0.4" }
-rand                             = { default-features = false, version = "0.8" }
+rand                             = { default-features = false, version = "0.10" }
 reqwest                          = { default-features = false, version = "0.12" }
 rpds                             = { default-features = false, version = "1" }
 rusqlite                         = { default-features = false, version = "=0.41.1" }

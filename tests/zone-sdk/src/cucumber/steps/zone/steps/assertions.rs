@@ -1,15 +1,13 @@
-use lb_core::mantle::{ledger::NoteId, ops::OpRef};
+use lb_core::mantle::{notes::NoteNullifier, ops::OpRef};
 
 use super::{
     CONCURRENT_DUPLICATE_SETTLE_SECS, DEFAULT_ZONE_SEQUENCER, Duration, HashMap, HashSet,
     Inscription, Step, StepError, StepResult, ZoneWorld, assert_sorted_outcome,
     collect_indexed_messages, collect_indexed_messages_exactly_once, ensure_zone_messages_included,
     ensure_zone_transactions_included, log_step_error, make_inscription, parse_balance_payload,
-    replay_finalized_history, scan_indexer_for_payloads, single_column_table,
-    wait_for_channel_transfer_input_count, wait_for_channel_wallet_counts,
-    wait_for_channel_wallet_note, wait_for_deposit, wait_for_exact_indexed_payload_count,
-    wait_for_finalized_deposit_via_sequencer, wait_for_indexer_unordered,
-    wait_for_messages_finalized, wait_for_transactions_finalized,
+    replay_finalized_history, scan_indexer_for_payloads, single_column_table, wait_for_deposit,
+    wait_for_exact_indexed_payload_count, wait_for_finalized_deposit_via_sequencer,
+    wait_for_indexer_unordered, wait_for_messages_finalized, wait_for_transactions_finalized,
     wait_until_sorted_conflict_settles, zone_step_error,
 };
 
@@ -256,7 +254,7 @@ async fn step_zone_indexer_returns_finalized_deposit(
     deposit_alias: String,
     timeout_seconds: u64,
 ) -> StepResult {
-    let (deposit, amount) = world
+    let (tx_hash, metadata) = world
         .zone
         .resolve_submitted_deposit(&deposit_alias)?
         .clone();
@@ -264,101 +262,8 @@ async fn step_zone_indexer_returns_finalized_deposit(
 
     wait_for_deposit(
         indexer,
-        &deposit,
-        amount,
-        Duration::from_secs(timeout_seconds),
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))
-}
-
-#[cucumber::then(
-    expr = "the zone indexer returns a finalized channel transfer consuming {int} inputs in {int} seconds"
-)]
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "Cucumber step functions require `&mut World` as the first parameter"
-)]
-async fn step_zone_indexer_returns_finalized_channel_transfer_input_count(
-    world: &mut ZoneWorld,
-    step: &Step,
-    expected_inputs: usize,
-    timeout_seconds: u64,
-) -> StepResult {
-    let indexer = log_step_error(step, world.zone.indexer())?;
-
-    wait_for_channel_transfer_input_count(
-        indexer,
-        expected_inputs,
-        Duration::from_secs(timeout_seconds),
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))
-}
-
-#[cucumber::then(
-    expr = "the channel wallet of {string} contains a note of value {int} in {int} seconds"
-)]
-#[cucumber::when(
-    expr = "the channel wallet of {string} contains a note of value {int} in {int} seconds"
-)]
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "Cucumber step functions require `&mut World` as the first parameter"
-)]
-async fn step_channel_wallet_contains_note(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    value: u64,
-    timeout_seconds: u64,
-) -> StepResult {
-    let client = log_step_error(step, world.zone.sequencer_client(&sequencer_alias))?;
-    wait_for_channel_wallet_note(client, value, false, Duration::from_secs(timeout_seconds))
-        .await
-        .map_err(|error| zone_step_error(step, &error))
-}
-
-#[cucumber::then(
-    expr = "the channel wallet of {string} contains a finalized note of value {int} in {int} seconds"
-)]
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "Cucumber step functions require `&mut World` as the first parameter"
-)]
-async fn step_channel_wallet_contains_finalized_note(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    value: u64,
-    timeout_seconds: u64,
-) -> StepResult {
-    let client = log_step_error(step, world.zone.sequencer_client(&sequencer_alias))?;
-    wait_for_channel_wallet_note(client, value, true, Duration::from_secs(timeout_seconds))
-        .await
-        .map_err(|error| zone_step_error(step, &error))
-}
-
-#[cucumber::then(
-    expr = "the channel wallet of {string} has exactly {int} finalized and {int} unfinalized notes in {int} seconds"
-)]
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "Cucumber step functions require `&mut World` as the first parameter"
-)]
-async fn step_channel_wallet_has_exact_counts(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: String,
-    finalized: usize,
-    unfinalized: usize,
-    timeout_seconds: u64,
-) -> StepResult {
-    let client = log_step_error(step, world.zone.sequencer_client(&sequencer_alias))?;
-    wait_for_channel_wallet_counts(
-        client,
-        finalized,
-        unfinalized,
+        tx_hash,
+        &metadata,
         Duration::from_secs(timeout_seconds),
     )
     .await
@@ -373,7 +278,7 @@ async fn step_zone_sequencer_finalizes_deposit(
     deposit_alias: String,
     timeout_seconds: u64,
 ) -> StepResult {
-    let (deposit, amount) = world
+    let (tx_hash, metadata) = world
         .zone
         .resolve_submitted_deposit(&deposit_alias)?
         .clone();
@@ -381,8 +286,8 @@ async fn step_zone_sequencer_finalizes_deposit(
 
     wait_for_finalized_deposit_via_sequencer(
         events,
-        &deposit,
-        amount,
+        tx_hash,
+        &metadata,
         Duration::from_secs(timeout_seconds),
     )
     .await
@@ -488,7 +393,7 @@ async fn step_double_handed_messages_are_refunded(
         let submitted = message.tx_hash.ok_or_else(|| StepError::LogicalError {
             message: format!("Zone message '{alias}' has no submitted tx hash"),
         })?;
-        let fee_notes: HashSet<NoteId> = checkpoint
+        let fee_notes: HashSet<NoteNullifier> = checkpoint
             .pending_txs
             .iter()
             .filter(|(hash, _)| *hash == submitted)

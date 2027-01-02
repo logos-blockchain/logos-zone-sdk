@@ -11,7 +11,7 @@ use lb_core::{
 use lb_key_management_system_service::keys::Ed25519Signature;
 
 use super::{
-    types::{ChannelWalletView, Error, PreparedChannelConfig},
+    types::{Error, PreparedChannelConfig},
     zone_sequencer::ZoneSequencer,
 };
 use crate::{adapter, sequencer::zone_sequencer::PublishReceipt};
@@ -120,7 +120,8 @@ where
         self.sequencer.do_submit_signed_tx(tx, msg_id)
     }
 
-    /// Update the channel's config.
+    /// Update the channel's config, or create the channel: a config on a
+    /// channel that does not exist yet creates it and needs no signature.
     ///
     /// For an existing channel the sequencer's signing key must be on the
     /// channel's current accredited list (at any position) and the channel's
@@ -149,7 +150,6 @@ where
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<(PublishReceipt, SignedOps<Unverified, StandardMode>), Error> {
         self.sequencer
             .do_channel_config(
@@ -157,7 +157,6 @@ where
                 posting_timeframe,
                 posting_timeout,
                 configuration_threshold,
-                transfer_threshold,
             )
             .await
     }
@@ -183,7 +182,6 @@ where
         posting_timeframe: SlotTimeframe,
         posting_timeout: SlotTimeout,
         configuration_threshold: u16,
-        transfer_threshold: u16,
     ) -> Result<PreparedChannelConfig, Error> {
         self.sequencer
             .do_prepare_channel_config(
@@ -191,7 +189,6 @@ where
                 posting_timeframe,
                 posting_timeout,
                 configuration_threshold,
-                transfer_threshold,
             )
             .await
     }
@@ -212,11 +209,5 @@ where
     ) -> Result<PublishReceipt, Error> {
         self.sequencer
             .do_submit_channel_config(prepared, signatures)
-    }
-
-    /// The channel's tracked note set — see [`ZoneSequencer::channel_wallet`].
-    #[must_use]
-    pub fn channel_wallet(&self) -> ChannelWalletView {
-        self.sequencer.channel_wallet()
     }
 }

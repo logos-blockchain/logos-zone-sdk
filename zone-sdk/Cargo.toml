@@ -29,7 +29,6 @@ lb-key-management-system-service = { workspace = true }
 lb-log-targets                   = { workspace = true }
 lb-testing-framework             = { optional = true, workspace = true }
 lb-time                          = { workspace = true }
-rand                             = { workspace = true }
 reqwest                          = { workspace = true }
 rpds                             = { workspace = true }
 serde                            = { features = ["derive"], workspace = true }
@@ -41,5 +40,4 @@ tokio                            = { features = ["macros", "rt", "sync", "time"]
 tracing                          = { workspace = true }
 
 [dev-dependencies]
-lb-core    = { features = ["test-utils"], workspace = true }
-num-bigint = { workspace = true }
+lb-core = { features = ["test-utils"], workspace = true }

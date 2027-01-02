@@ -6,11 +6,11 @@ use lb_core::{
         channel::{SlotTimeframe, SlotTimeout},
         ledger::verification_mode::StandardMode,
         ops::{
-            Op, OpProof, OpRef,
+            ChannelInscribeProof, Op, OpProof, OpRef,
             channel::{
                 ChannelId, ChannelKeyIndex, MsgId, VerifiedChannelKeys,
                 config::ChannelConfigOp,
-                inscribe::{Inscription, InscriptionOp},
+                inscribe::{Inscription, InscriptionOp, MiniBlocks},
             },
         },
         traits::{Hashable as _, MantleTx},
@@ -221,7 +221,10 @@ where
     let signature = sign_tx(tx_hash, signing_key);
     let ops_proofs = attach_transfer_proof(
         &inscribe_tx,
-        [OpProof::Ed25519Sig(signature)].into(),
+        [OpProof::ChannelInscribe(
+            ChannelInscribeProof::without_steps(signature),
+        )]
+        .into(),
         transfer_proof,
     )?;
 
@@ -231,16 +234,22 @@ where
     Ok((signed_tx, msg_id, pre_fund))
 }
 
-/// Sign a funded inscription tx this sequencer built itself with its
-/// `Ed25519Sig`.
+/// Sign a funded inscription tx this sequencer built itself: its signature
+/// is the inscribe proof, which moves no channel notes.
 pub(super) fn sign_own_tx(
     tx: Ops,
     transfer_proof: Option<OpProof>,
     signing_key: &Ed25519Key,
 ) -> Result<SignedOps<Unverified, StandardMode>, Error> {
     let own_sig = sign_tx(tx.hash(), signing_key);
-    let ops_proofs =
-        attach_transfer_proof(&tx, [OpProof::Ed25519Sig(own_sig)].into(), transfer_proof)?;
+    let ops_proofs = attach_transfer_proof(
+        &tx,
+        [OpProof::ChannelInscribe(
+            ChannelInscribeProof::without_steps(own_sig),
+        )]
+        .into(),
+        transfer_proof,
+    )?;
     SignedOps::from_parts(tx, ops_proofs)
         .map_err(|error| Error::Network(format!("failed to assemble signed tx: {error:?}")))
 }
@@ -266,7 +275,6 @@ pub(super) async fn build_and_fund_config<Node>(
     posting_timeframe: SlotTimeframe,
     posting_timeout: SlotTimeout,
     configuration_threshold: u16,
-    transfer_threshold: u16,
 ) -> Result<(Ops, Option<OpProof>), Error>
 where
     Node: adapter::Node + Sync,
@@ -283,7 +291,6 @@ where
         posting_timeframe,
         posting_timeout,
         non_zero(configuration_threshold, "configuration_threshold")?,
-        non_zero(transfer_threshold, "transfer_threshold")?,
     )
     .map_err(|_| {
         Error::Network(format!(
@@ -344,7 +351,6 @@ pub(super) async fn create_channel_config_tx<Node>(
     posting_timeframe: SlotTimeframe,
     posting_timeout: SlotTimeout,
     configuration_threshold: u16,
-    transfer_threshold: u16,
 ) -> Result<SignedOps<Unverified, StandardMode>, Error>
 where
     Node: adapter::Node + Sync,
@@ -358,7 +364,6 @@ where
         posting_timeframe,
         posting_timeout,
         configuration_threshold,
-        transfer_threshold,
     )
     .await?;
 
@@ -381,6 +386,7 @@ pub(super) fn prepare_tx(
         inscription,
         parent,
         signer: signing_key.public_key().into_unverified(),
+        mini_blocks: MiniBlocks::default(),
     };
     let msg_id = inscription_op.id();
     // TODO: Return `Error` in case there's too many ops already.

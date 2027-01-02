@@ -2,26 +2,22 @@ use std::num::NonZero;
 
 use lb_common_http_client::Slot;
 use lb_core::mantle::{
-    Note, Op, Utxo,
+    Note, Op,
     channel::{SlotTimeframe, SlotTimeout},
-    ledger::{BoundedInputs, NoteId, Outputs},
+    notes::NoteNullifier,
     ops::channel::{
-        ChannelId, MsgId, VerifiedChannelKeys,
-        channel_transfer::ChannelTransferOp,
-        config::ChannelConfigOp,
-        deposit::{DepositOp, Metadata},
-        withdraw::ChannelWithdrawOp,
+        ChannelId, MsgId, VerifiedChannelKeys, config::ChannelConfigOp, deposit::Metadata,
     },
     traits::Hashable as _,
-    transactions::MantleTxBuilder,
+    transactions::{MantleTxBuilder, builder::FundingNote},
 };
 use lb_groth16::Fr;
-use lb_key_management_system_service::keys::Ed25519PublicKey;
+use lb_key_management_system_service::keys::Ed25519Key;
 
 use super::*;
 use crate::{
-    sequencer::types::{ChannelNote, PendingFunding},
-    test_support::{header_id, inscribe_op, unverified_tx_with_ops},
+    sequencer::types::PendingFunding,
+    test_support::{deposit_op, header_id, inscribe_op, unverified_tx_with_ops, withdraw_op},
 };
 
 /// The checkpoint every byte fixture encodes, under `last_msg_id`. Every
@@ -34,41 +30,25 @@ fn fixture(last_msg_id: MsgId) -> SequencerCheckpoint {
 }
 
 /// One op of every kind the SDK pre-funds, on the fixture's channel.
-fn channel_ops() -> [Op; 5] {
+fn channel_ops() -> [Op; 4] {
     let channel_id = ChannelId::from([7; 32]);
     let op = inscribe_op(channel_id, MsgId::root(), b"fixture");
-    let note = Note::new(10, Fr::from(9u64).into());
     let config = ChannelConfigOp::new(
         channel_id,
         MsgId::root(),
-        VerifiedChannelKeys::try_from(vec![Ed25519PublicKey::from_bytes(&[1; 32]).unwrap()])
-            .unwrap(),
+        VerifiedChannelKeys::try_from(vec![Ed25519Key::from_bytes(&[1; 32]).public_key()]).unwrap(),
         SlotTimeframe::from(2u32),
         SlotTimeout::from(3u32),
         NonZero::<u16>::MIN,
-        NonZero::<u16>::MIN,
     )
     .unwrap();
-    let deposit = DepositOp {
-        channel_id,
-        inputs: BoundedInputs::from(NoteId::from(Fr::from(4u64))).into(),
-        metadata: Metadata::new_unchecked(b"deposit".to_vec()),
-    };
-    let withdraw = ChannelWithdrawOp {
-        channel_id,
-        inputs: BoundedInputs::from(NoteId::from(Fr::from(5u64))).into(),
-    };
-    let transfer = ChannelTransferOp {
-        channel_id,
-        inputs: BoundedInputs::from(NoteId::from(Fr::from(6u64))).into(),
-        outputs: Outputs::new([note]),
-    };
+    let deposit = deposit_op(channel_id, 4, Metadata::new_unchecked(b"deposit".to_vec()));
+    let withdraw = withdraw_op(channel_id, 5);
     [
         Op::ChannelInscribe(op),
         Op::ChannelConfig(config),
         Op::ChannelDeposit(deposit),
         Op::ChannelWithdraw(withdraw),
-        Op::ChannelTransfer(transfer),
     ]
 }
 
@@ -83,12 +63,6 @@ fn checkpoint(last_msg_id: MsgId, pre_fund: MantleTxBuilder) -> SequencerCheckpo
         pending_txs: vec![(tx_hash, tx)],
         lib: header_id(3),
         lib_slot: Slot::from(42),
-        channel_notes: vec![ChannelNote {
-            note_id: NoteId::from(Fr::from(5u64)),
-            value: 10,
-            pk: Fr::from(9u64).into(),
-            slot: Slot::from(7),
-        }],
         finalized_config,
         funding: vec![
             PendingFunding {
@@ -110,7 +84,6 @@ fn assert_is_fixture(checkpoint: &SequencerCheckpoint, last_msg_id: MsgId) {
     assert_eq!(checkpoint.last_msg_id, expected.last_msg_id);
     assert_eq!(checkpoint.lib, expected.lib);
     assert_eq!(checkpoint.lib_slot, expected.lib_slot);
-    assert_eq!(checkpoint.channel_notes, expected.channel_notes);
     assert_eq!(checkpoint.finalized_config, expected.finalized_config);
     assert_eq!(checkpoint.pending_txs.len(), 1);
     assert_eq!(checkpoint.pending_txs[0].0, expected.pending_txs[0].0);
@@ -169,38 +142,34 @@ const UNVERSIONED_BODY: &str = "\
     111111111111111111111111290000000000000000";
 /// The bytes of `fixture` after its message id, in version 1's layout.
 const V1_BODY: &str = "\
-    010000000000000076f61375d81d2cddaecf88fc33ce8347c7218b7abbad1458\
-    5053c6125a178767cd0000000000000011111111111111111111111111111111\
+    010000000000000094668eec2537f73bea4f1ea1433380104ee1749a16e0f475\
+    c1d354e908e38d5ccf0000000000000011111111111111111111111111111111\
     1111111111111111111111111111111101110707070707070707070707070707\
     0707070707070707070707070707070707070700000066697874757265000000\
     00000000000000000000000000000000000000000000000000000000003b6a27\
     bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29000000\
     0000000000000000000000000000000000000000000000000000000000000000\
-    0000000000000000000000000000000000000000000000000000000000030000\
-    00000000000000000000000000000000000000000000000000000000002a0000\
-    0000000000010000000000000005000000000000000000000000000000000000\
-    000000000000000000000000000a000000000000000900000000000000000000\
-    0000000000000000000000000000000000000000000700000000000000728587\
-    04384c2a1f436750c409594eaec569e801254ed1c217bf9463b2d3bcc4020000\
-    000000000076f61375d81d2cddaecf88fc33ce8347c7218b7abbad14585053c6\
-    125a17876728000000000000000105000000000000006c000000000000001107\
-    0707070707070707070707070707070707070707070707070707070707070707\
-    0000006669787475726500000000000000000000000000000000000000000000\
-    000000000000000000003b6a27bcceb6a42d62a3a8d02a6f0d73653215771de2\
-    43a63ac048a18b59da296f000000000000001007070707070707070707070707\
-    0707070707070707070707070707070707070700000000000000000000000000\
-    0000000000000000000000000000000000000001000101010101010101010101\
-    0101010101010101010101010101010101010101010200000003000000010001\
-    004d000000000000001207070707070707070707070707070707070707070707\
-    0707070707070707070701040000000000000000000000000000000000000000\
-    0000000000000000000000070000006465706f73697442000000000000001307\
-    0707070707070707070707070707070707070707070707070707070707070701\
-    0500000000000000000000000000000000000000000000000000000000000000\
-    6b00000000000000140707070707070707070707070707070707070707070707\
-    0707070707070707070106000000000000000000000000000000000000000000\
-    00000000000000000000010a0000000000000009000000000000000000000000\
-    0000000000000000000000000000000000000011111111111111111111111111\
-    11111111111111111111111111111111111111290000000000000000";
+    0000000000000000000000000000000000000000000000000000000000000003\
+    000000000000000000000000000000000000000000000000000000000000002a\
+    0000000000000091013f25ba612b59c1445b09c58cff74531356e5fdc6663213\
+    b21913bf8f82f5020000000000000094668eec2537f73bea4f1ea1433380104e\
+    e1749a16e0f475c1d354e908e38d5c2800000000000000010400000000000000\
+    6e00000000000000110707070707070707070707070707070707070707070707\
+    0707070707070707070700000066697874757265000000000000000000000000\
+    00000000000000000000000000000000000000003b6a27bcceb6a42d62a3a8d0\
+    2a6f0d73653215771de243a63ac048a18b59da2900006d000000000000001007\
+    0707070707070707070707070707070707070707070707070707070707070700\
+    0000000000000000000000000000000000000000000000000000000000000001\
+    008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f\
+    5c02000000030000000100760000000000000012070707070707070707070707\
+    0707070707070707070707070707070707070707010400000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000700\
+    00006465706f7369746300000000000000130707070707070707070707070707\
+    0707070707070707070707070707070707070105000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000111111111111111111111111\
+    1111111111111111111111111111111111111111290000000000000000";
 /// Version 1's variant index.
 const V1_TAG: &str = "00000000";
 const MSG_ID_42: &str = "4242424242424242424242424242424242424242424242424242424242424242";
@@ -279,16 +248,15 @@ fn a_pre_fund_that_does_not_decode_is_an_error() {
 }
 
 #[test]
-fn a_pre_fund_with_ledger_inputs_is_refused() {
-    let note = Note::new(10, Fr::from(9u64).into());
+fn a_pre_fund_with_funding_inputs_is_refused() {
+    let funding = FundingNote {
+        note: Note::new(10, Fr::from(1u64), Fr::from(9u64).into()),
+        nullifier: NoteNullifier(Fr::from(8u64)),
+    };
     let pre_fund = MantleTxBuilder::new()
         .extend_ops(channel_ops())
         .unwrap()
-        .add_ledger_input(Utxo {
-            op_id: [8; 32],
-            output_index: 1,
-            note,
-        })
+        .extend_funding_inputs(Fr::from(0u64), [funding])
         .unwrap();
     let checkpoint = checkpoint(MsgId::root(), pre_fund);
     let tx_hash = checkpoint.funding[0].tx_hash;

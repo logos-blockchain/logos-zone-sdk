@@ -1,11 +1,7 @@
 use super::{
-    AtomicZoneDepositRequest, Duration, Ed25519Key, Inscription, Metadata, PublishResult,
-    SequencerCheckpoint, Step, StepError, StepResult, TxHash, Utxo, VerifiedChannelKeys,
-    WalletInfo, WalletReservedInputs, ZONE_CHANNEL_DEPOSIT_THRESHOLD,
-    ZONE_CHANNEL_WITHDRAW_THRESHOLD, ZoneDeposit, ZoneWorld, build_zone_deposit,
-    build_zone_deposit_from_values, current_available_utxos_for_wallet, log_step_error,
-    make_inscription, submit_atomic_zone_deposit, submit_zone_channel_split, submit_zone_deposit,
-    timeout, zone_step_error,
+    Duration, Ed25519Key, Inscription, Metadata, PublishResult, SequencerCheckpoint, Step,
+    StepError, StepResult, TxHash, VerifiedChannelKeys, WalletInfo, ZONE_CHANNEL_CONFIG_THRESHOLD,
+    ZoneWorld, log_step_error, submit_zone_deposit, timeout, zone_step_error,
 };
 
 pub(in super::super) async fn submit_zone_channel_config(
@@ -51,8 +47,7 @@ pub(in super::super) async fn submit_zone_channel_config(
             VerifiedChannelKeys::new_unchecked(authorized_keys),
             posting_timeframe.into(),
             posting_timeout.into(),
-            ZONE_CHANNEL_WITHDRAW_THRESHOLD,
-            ZONE_CHANNEL_DEPOSIT_THRESHOLD,
+            ZONE_CHANNEL_CONFIG_THRESHOLD,
         )
         .await
         .map_err(|error| StepError::LogicalError {
@@ -70,8 +65,8 @@ pub(in super::super) async fn submit_zone_channel_config(
     .await
 }
 
-/// `threshold` sets both the config and transfer thresholds;
-/// `posting_timeframe` is in slots (0 = no rotation).
+/// `threshold` is the configuration threshold; `posting_timeframe` is in
+/// slots (0 = no rotation).
 pub(in super::super) async fn prepare_zone_channel_config(
     world: &mut ZoneWorld,
     step: &Step,
@@ -94,7 +89,6 @@ pub(in super::super) async fn prepare_zone_channel_config(
             posting_timeframe.into(),
             0.into(),
             threshold,
-            threshold,
         )
         .await
         .map_err(|error| StepError::LogicalError {
@@ -103,16 +97,13 @@ pub(in super::super) async fn prepare_zone_channel_config(
 
     // Read the funded config back the way a remote signer would (via
     // `proposed_config`) and confirm the SDK encoded exactly the key set and
-    // thresholds we requested — i.e. inspect the config before it is signed.
+    // threshold we requested — i.e. inspect the config before it is signed.
     let proposed = prepared.proposed_config();
     let proposed_keys = proposed.keys().iter().copied().collect::<Vec<_>>();
-    if proposed_keys != authorized_keys
-        || proposed.configuration_threshold().get() != threshold
-        || proposed.transfer_threshold().get() != threshold
-    {
+    if proposed_keys != authorized_keys || proposed.configuration_threshold().get() != threshold {
         return Err(StepError::LogicalError {
             message: format!(
-                "prepared config '{transaction_alias}' does not match the requested keys/thresholds",
+                "prepared config '{transaction_alias}' does not match the requested keys/threshold",
             ),
         });
     }
@@ -302,22 +293,6 @@ fn resolve_zone_wallet(world: &ZoneWorld, sequencer_alias: &str) -> Result<Walle
     world.node.resolve_wallet(wallet_name)
 }
 
-fn record_zone_wallet_submission(
-    world: &ZoneWorld,
-    wallet_name: &str,
-    tx_hash: TxHash,
-    reserved_inputs: Vec<Utxo>,
-) -> StepResult {
-    world.node.with_wallets_mut(|wallets| {
-        wallets.record_wallet_reservation(
-            wallet_name.to_owned(),
-            tx_hash,
-            WalletReservedInputs::new(reserved_inputs, Vec::new()),
-            0,
-        );
-    })
-}
-
 pub(in super::super) async fn submit_zone_deposit_transaction(
     world: &mut ZoneWorld,
     step: &Step,
@@ -329,181 +304,18 @@ pub(in super::super) async fn submit_zone_deposit_transaction(
     let node_url = log_step_error(step, world.zone_node_url_for_sequencer(&channel_alias))?;
     let wallet = log_step_error(step, resolve_zone_wallet(world, &channel_alias))?;
     let public_key = log_step_error(step, wallet.public_key())?;
-    let available_utxos = log_step_error(
-        step,
-        current_available_utxos_for_wallet(&mut world.node, &step.value, &wallet.wallet_name).await,
-    )?;
-    let ZoneDeposit {
-        deposit,
-        reserved_inputs,
-        channel_notes,
-    } = build_zone_deposit(
-        available_utxos,
-        world.zone.sequencer_channel_id(&channel_alias)?,
-        amount,
-        metadata,
-    )
-    .map_err(|error| zone_step_error(step, &error))?;
+    let channel_id = world.zone.sequencer_channel_id(&channel_alias)?;
 
-    let response = submit_zone_deposit(&node_url, &deposit, public_key)
+    let tx_hash = submit_zone_deposit(&node_url, channel_id, amount, metadata.clone(), public_key)
         .await
         .map_err(|error| zone_step_error(step, &error))?;
 
     world
         .zone
-        .remember_deposit_channel_notes(transaction_alias.clone(), channel_notes);
-    world
-        .zone
-        .remember_submitted_deposit(transaction_alias.clone(), deposit, amount);
-    record_zone_wallet_submission(world, &wallet.wallet_name, response, reserved_inputs)?;
-    world
-        .node
-        .remember_submitted_transaction(transaction_alias, response);
-
-    Ok(())
-}
-
-/// Consumes one wallet note per listed value.
-pub(in super::super) async fn submit_zone_multi_deposit_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    transaction_alias: String,
-    channel_alias: String,
-    input_values: Vec<u64>,
-    metadata: Metadata,
-) -> StepResult {
-    let node_url = log_step_error(step, world.zone_node_url_for_sequencer(&channel_alias))?;
-    let wallet = log_step_error(step, resolve_zone_wallet(world, &channel_alias))?;
-    let public_key = log_step_error(step, wallet.public_key())?;
-    let available_utxos = log_step_error(
-        step,
-        current_available_utxos_for_wallet(&mut world.node, &step.value, &wallet.wallet_name).await,
-    )?;
-    let amount: u64 = input_values.iter().sum();
-    let ZoneDeposit {
-        deposit,
-        reserved_inputs,
-        channel_notes,
-    } = build_zone_deposit_from_values(
-        available_utxos,
-        world.zone.sequencer_channel_id(&channel_alias)?,
-        &input_values,
-        metadata,
-    )
-    .map_err(|error| zone_step_error(step, &error))?;
-
-    let response = submit_zone_deposit(&node_url, &deposit, public_key)
-        .await
-        .map_err(|error| zone_step_error(step, &error))?;
-
-    world
-        .zone
-        .remember_deposit_channel_notes(transaction_alias.clone(), channel_notes);
-    world
-        .zone
-        .remember_submitted_deposit(transaction_alias.clone(), deposit, amount);
-    record_zone_wallet_submission(world, &wallet.wallet_name, response, reserved_inputs)?;
-    world
-        .node
-        .remember_submitted_transaction(transaction_alias, response);
-
-    Ok(())
-}
-
-pub(in super::super) async fn submit_zone_channel_split_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: &str,
-    deposit_alias: &str,
-    dust_count: usize,
-    transaction_alias: String,
-) -> StepResult {
-    let node_url = log_step_error(step, world.zone_node_url_for_sequencer(sequencer_alias))?;
-    let wallet = log_step_error(step, resolve_zone_wallet(world, sequencer_alias))?;
-    let public_key = log_step_error(step, wallet.public_key())?;
-    let channel_id = world.zone.sequencer_channel_id(sequencer_alias)?;
-    let signing_key =
-        log_step_error(step, world.zone.sequencer_signing_key(sequencer_alias))?.clone();
-    let input_note = *log_step_error(
-        step,
-        world.zone.resolve_deposit_channel_notes(deposit_alias),
-    )?
-    .first()
-    .ok_or_else(|| StepError::LogicalError {
-        message: format!("Zone deposit '{deposit_alias}' created no channel notes to split"),
-    })?;
-
-    let tx_hash = submit_zone_channel_split(
-        &node_url,
-        channel_id,
-        &signing_key,
-        public_key,
-        input_note,
-        dust_count,
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))?;
-
+        .remember_submitted_deposit(transaction_alias.clone(), tx_hash, metadata);
     world
         .node
         .remember_submitted_transaction(transaction_alias, tx_hash);
-
-    Ok(())
-}
-
-pub(in super::super) async fn submit_atomic_zone_deposit_transaction(
-    world: &mut ZoneWorld,
-    step: &Step,
-    sequencer_alias: &str,
-    transaction_alias: String,
-    message_alias: String,
-    amount: u64,
-    metadata: Metadata,
-) -> StepResult {
-    let node_url = log_step_error(step, world.zone_node_url_for_sequencer(sequencer_alias))?;
-    let wallet = log_step_error(step, resolve_zone_wallet(world, sequencer_alias))?;
-    let public_key = log_step_error(step, wallet.public_key())?;
-    let available_utxos = log_step_error(
-        step,
-        current_available_utxos_for_wallet(&mut world.node, &step.value, &wallet.wallet_name).await,
-    )?;
-    let sequencer = log_step_error(step, world.zone.sequencer_client(sequencer_alias))?;
-    let inscription_data = make_inscription(&format!("Mint {amount} to Alice"));
-
-    let submission = submit_atomic_zone_deposit(
-        &node_url,
-        sequencer,
-        AtomicZoneDepositRequest {
-            channel_id: world.zone.sequencer_channel_id(sequencer_alias)?,
-            funding_public_key: public_key,
-            available_utxos,
-            amount,
-            metadata,
-            inscription_data: inscription_data.clone(),
-        },
-    )
-    .await
-    .map_err(|error| zone_step_error(step, &error))?;
-
-    world
-        .zone
-        .remember_submitted_deposit(transaction_alias.clone(), submission.deposit, amount);
-    remember_published_zone_message(
-        world,
-        sequencer_alias,
-        message_alias,
-        inscription_data,
-        &submission.publish,
-    );
-    record_zone_wallet_submission(
-        world,
-        &wallet.wallet_name,
-        submission.publish.tx_hash(),
-        submission.reserved_inputs,
-    )?;
-    world
-        .node
-        .remember_submitted_transaction(transaction_alias, submission.publish.tx_hash());
 
     Ok(())
 }
